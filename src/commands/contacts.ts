@@ -1,4 +1,5 @@
 import chalk from "chalk";
+import { parseContactChanges } from "../services/contact-update.ts";
 import ora from "ora";
 import type { Person, ContactGroup } from "../types/google-apis.ts";
 import { ContactsService } from "../services/contacts-service.ts";
@@ -443,41 +444,8 @@ async function updateContact(contactsService: ContactsService, resourceName: str
 
   const spinner = ora("Updating contact...").start();
   try {
-    const options: {
-      firstName?: string;
-      lastName?: string;
-      email?: string;
-      phone?: string;
-      organization?: string;
-      jobTitle?: string;
-    } = {};
-
-    for (let i = 0; i < args.length; i++) {
-      const arg = args[i];
-      if (!arg) continue;
-
-      if (arg === "--first-name") {
-        const value = args[++i]!;
-        if (value) options.firstName = value;
-      } else if (arg === "--last-name") {
-        const value = args[++i]!;
-        if (value) options.lastName = value;
-      } else if (arg === "--email") {
-        const value = args[++i]!;
-        if (value) options.email = value;
-      } else if (arg === "--phone") {
-        const value = args[++i]!;
-        if (value) options.phone = value;
-      } else if (arg === "--organization") {
-        const value = args[++i]!;
-        if (value) options.organization = value;
-      } else if (arg === "--job-title") {
-        const value = args[++i]!;
-        if (value) options.jobTitle = value;
-      }
-    }
-
-    const contact = await contactsService.updateContact(resourceName, options);
+    const changes = parseContactChanges(args);
+    const contact = await contactsService.updateContactFields(resourceName, changes);
 
     spinner.succeed("Contact updated successfully");
 

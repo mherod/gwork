@@ -177,7 +177,7 @@ Basic Commands:
   find-email <email>                          Find contact by email
   find-name <name>                            Find contact by name
   create [options]                            Create a new contact
-  update <resourceName> [options]             Update a contact
+  update <resourceName> [options] --confirm   Update using paired old/new field values
   delete <resourceName> --confirm             Delete a contact
 
 Group Management:
@@ -211,6 +211,9 @@ Examples:
   gwork contacts search "john"
   gwork contacts find-email "john@example.com"
   gwork contacts create --first-name John --last-name Doe --email john@example.com --confirm
+  gwork contacts update people/123 --old-email old@example.com --email new@example.com --confirm
+  Update fields: first-name, last-name, email, phone, organization, job-title.
+  Each --<field> requires --old-<field>; use an empty old value for an unset field.
   gwork contacts profile
   gwork contacts stats
 `);

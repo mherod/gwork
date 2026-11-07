@@ -373,11 +373,19 @@ gwork contacts create --first-name John --last-name Doe \
   --email john@example.com --phone "+1-555-1234" --confirm
 
 # Update contact
-gwork contacts update <resourceName> --email newemail@example.com --confirm
+gwork contacts update <resourceName> --old-email old@example.com --email new@example.com --confirm
 
 # Delete contact
 gwork contacts delete <resourceName> --confirm
 ```
+
+Updates require `--old-<field>` alongside each new value: `first-name`, `last-name`,
+`email`, `phone`, `organization`, or `job-title`. Values match exactly; a missing,
+mismatched, or ambiguous old value aborts the entire update. Use `--old-phone ""`
+to set a currently unset phone number. New values must be nonempty. Matching email
+and phone entries are replaced individually, preserving other entries and labels.
+The contact's version metadata is retained in the write, and only edited field
+groups are sent. Existing scripts must supply the old values; `--confirm` is still required.
 
 **Group Management:**
 ```bash

@@ -25,6 +25,8 @@ import type {
   CreateContactOptions,
 } from "../types/google-apis.ts";
 import type { people_v1 } from "googleapis";
+import { buildContactUpdate } from "./contact-update.ts";
+import type { ContactFieldChange } from "./contact-update.ts";
 
 export interface ContactsServiceDeps {
   matcher?: ContactMatcher;
@@ -467,6 +469,31 @@ export class ContactsService extends BaseService {
    * });
    * ```
    */
+  async updateContactFields(resourceName: string, changes: ContactFieldChange[]): Promise<Person> {
+    await this.initialize();
+    this.ensureInitialized();
+    validateResourceId(resourceName, "resourceName");
+    for (const change of changes) {
+      if (change.field === "email") validateEmail(change.newValue);
+    }
+    const fullResourceName = this.parseResourceName(resourceName);
+    const current = await this.getContact(fullResourceName);
+    const { person, updatePersonFields } = buildContactUpdate(current, changes);
+    try {
+      const result = await this.people!.people.updateContact({
+        resourceName: fullResourceName,
+        requestBody: person,
+        updatePersonFields,
+      });
+      if (!result || typeof result !== "object" || !("data" in result) || !result.data) {
+        throw new Error("No contact data returned");
+      }
+      return result.data;
+    } catch (error: unknown) {
+      handleGoogleApiError(error, "update contact");
+    }
+  }
+
   async updateContact(
     resourceName: string,
     contactData: CreateContactOptions

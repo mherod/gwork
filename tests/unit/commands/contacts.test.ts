@@ -152,6 +152,16 @@ describe("handleContactsCommand re-auth retry", () => {
     expect(deleteTokenCalls).toHaveLength(0);
   });
 
+  it("requires old values and confirmation before calling the guarded update service", async () => {
+    const update = mock(async () => ({ resourceName: "people/123" }));
+    const factory = () => ({ initialize: async () => {}, updateContactFields: update }) as unknown as ContactsService;
+    await handleContactsCommand("update", ["people/123", "--phone", "456", "--confirm"], "default", factory);
+    await handleContactsCommand("update", ["people/123", "--old-phone", "123", "--phone", "456"], "default", factory);
+    expect(update).not.toHaveBeenCalled();
+    await handleContactsCommand("update", ["people/123", "--old-phone", "123", "--phone", "456", "--confirm"], "default", factory);
+    expect(update).toHaveBeenCalledWith("people/123", [{ field: "phone", oldValue: "123", newValue: "456" }]);
+  });
+
   it("calls fatalExit when the re-auth retry also fails (max-attempt guard)", async () => {
     let callCount = 0;
     const factory = (_acc: string): ContactsService => {
