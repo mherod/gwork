@@ -1,5 +1,5 @@
 import chalk from "chalk";
-import { parseContactChanges } from "../services/contact-update.ts";
+import { parseContactUpdate } from "../services/contact-update.ts";
 import ora from "ora";
 import type { Person, ContactGroup } from "../types/google-apis.ts";
 import { ContactsService } from "../services/contacts-service.ts";
@@ -113,13 +113,20 @@ export async function handleContactsCommand(
   account = "default",
   serviceFactory: (account: string) => ContactsService = (acc) => new ContactsService(acc)
 ) {
-  await handleCommandWithRetry({
-    serviceName: "Contacts",
-    account,
-    subcommand,
-    serviceFactory,
-    execute: (svc) => contactsRegistry.execute(subcommand, svc, args),
-  });
+  const config = logger.getConfig();
+  const json = args.some((arg, index) => (arg === "--format" || arg === "-f") && args[index + 1] === "json");
+  if (json) logger.configure({ outputToStderr: true });
+  try {
+    await handleCommandWithRetry({
+      serviceName: "Contacts",
+      account,
+      subcommand,
+      serviceFactory,
+      execute: (svc) => contactsRegistry.execute(subcommand, svc, args),
+    });
+  } finally {
+    logger.configure(config);
+  }
 }
 
 async function listContacts(contactsService: ContactsService, args: string[]) {
@@ -150,13 +157,13 @@ async function listContacts(contactsService: ContactsService, args: string[]) {
 
     spinner.succeed(`Found ${contacts.length} contact(s)`);
 
-    if (contacts.length === 0) {
+    if (contacts.length === 0 && options.format !== "json") {
       logger.info(chalk.yellow("No contacts found"));
       process.exit(0);
     }
 
     if (options.format === "json") {
-      logger.info(JSON.stringify(contacts, null, 2));
+      console.log(JSON.stringify(contacts, null, 2));
     } else {
       printSectionHeader("\nContacts:");
       contacts.forEach((contact: Person, index: number) => {
@@ -200,7 +207,7 @@ async function getContact(contactsService: ContactsService, resourceName: string
     spinner.succeed("Contact fetched successfully");
 
     if (options.format === "json") {
-      logger.info(JSON.stringify(contact, null, 2));
+      console.log(JSON.stringify(contact, null, 2));
     } else {
       printSectionHeader("\nContact Details:");
 
@@ -276,13 +283,13 @@ async function searchContacts(contactsService: ContactsService, query: string, a
 
     spinner.succeed(`Found ${contacts.length} contact(s) matching "${query}"`);
 
-    if (contacts.length === 0) {
+    if (contacts.length === 0 && options.format !== "json") {
       logger.info(chalk.yellow("No contacts found"));
       process.exit(0);
     }
 
     if (options.format === "json") {
-      logger.info(JSON.stringify(contacts, null, 2));
+      console.log(JSON.stringify(contacts, null, 2));
     } else {
       printSectionHeader(`\nSearch Results for "${query}":`);
       contacts.forEach((contact: Person, index: number) => {
@@ -437,18 +444,36 @@ async function createContact(contactsService: ContactsService, args: string[]) {
 
 async function updateContact(contactsService: ContactsService, resourceName: string, args: string[]) {
   const confirm = args.includes("--confirm");
+  const { changes, dryRun, ifMatch, json } = parseContactUpdate(args);
 
-  if (!confirm) {
+  if (!confirm && !dryRun) {
     throw new ArgumentError("Please use --confirm flag to confirm this operation", "gwork contacts update <resourceName> [options] --confirm");
   }
 
-  const spinner = ora("Updating contact...").start();
+  const spinner = ora(dryRun ? "Previewing contact update..." : "Updating contact...").start();
   try {
-    const changes = parseContactChanges(args);
-    const contact = await contactsService.updateContactFields(resourceName, changes);
+    if (dryRun) {
+      const preview = await contactsService.previewContactUpdate(resourceName, changes, ifMatch);
+      spinner.succeed("Preview validated; no changes written");
+      if (json) console.log(JSON.stringify(preview, null, 2));
+      else {
+        logger.info(`Contact: ${preview.resourceName}\nETag: ${preview.etag}`);
+        for (const change of preview.changes) {
+          logger.info(`${change.field}: ${JSON.stringify(change.oldValue)} → ${JSON.stringify(change.newValue)}`);
+        }
+      }
+      process.exit(0);
+      return;
+    }
+    const contact = await contactsService.updateContactFields(resourceName, changes, ifMatch);
 
     spinner.succeed("Contact updated successfully");
 
+    if (json) {
+      console.log(JSON.stringify(contact, null, 2));
+      process.exit(0);
+      return;
+    }
     logger.info(chalk.green("\nUpdated Contact:"));
     logger.info(SEPARATOR);
     const name = contact.names?.[0]?.displayName || "No name";
@@ -502,13 +527,13 @@ async function listGroups(contactsService: ContactsService, args: string[]) {
 
     spinner.succeed(`Found ${groups.length} contact group(s)`);
 
-    if (groups.length === 0) {
+    if (groups.length === 0 && options.format !== "json") {
       logger.info(chalk.yellow("No contact groups found"));
       process.exit(0);
     }
 
     if (options.format === "json") {
-      logger.info(JSON.stringify(groups, null, 2));
+      console.log(JSON.stringify(groups, null, 2));
     } else {
       printSectionHeader("\nContact Groups:");
       groups.forEach((group: ContactGroup, index: number) => {
@@ -734,7 +759,7 @@ async function getProfile(contactsService: ContactsService, args: string[]) {
     spinner.succeed("Profile fetched successfully");
 
     if (options.format === "json") {
-      logger.info(JSON.stringify(profile, null, 2));
+      console.log(JSON.stringify(profile, null, 2));
     } else {
       printSectionHeader("\nYour Profile:");
 
@@ -976,13 +1001,13 @@ async function findDuplicates(contactsService: ContactsService, args: string[]) 
       `Found ${result.totalDuplicates} duplicate group(s) in ${result.totalContacts} contact(s)`
     );
 
-    if (result.totalDuplicates === 0) {
+    if (result.totalDuplicates === 0 && options.format !== "json") {
       logger.info(chalk.green("\n🎉 No duplicates found! Your contacts are clean."));
       process.exit(0);
     }
 
     if (options.format === "json") {
-      logger.info(JSON.stringify(result, null, 2));
+      console.log(JSON.stringify(result, null, 2));
     } else if (options.showDetails) {
       // Detailed format
       printSectionHeader("\nDuplicate Analysis:");
@@ -1089,7 +1114,7 @@ async function findMissingNames(contactsService: ContactsService, args: string[]
       `Found ${result.contactsWithIssues} contact(s) with missing names`
     );
 
-    if (result.contactsWithIssues === 0) {
+    if (result.contactsWithIssues === 0 && options.format !== "json") {
       logger.info(
         chalk.green("\n🎉 All contacts have proper names!")
       );
@@ -1097,7 +1122,7 @@ async function findMissingNames(contactsService: ContactsService, args: string[]
     }
 
     if (options.format === "json") {
-      logger.info(JSON.stringify(result, null, 2));
+      console.log(JSON.stringify(result, null, 2));
     } else {
       logger.info(chalk.bold("\nContacts with Missing Names:"));
       logger.info("─".repeat(100));
@@ -1160,7 +1185,7 @@ async function analyzeGenericNames(contactsService: ContactsService, args: strin
       `Found ${result.contactsWithGenericNames} contact(s) with generic names`
     );
 
-    if (result.contactsWithGenericNames === 0) {
+    if (result.contactsWithGenericNames === 0 && options.format !== "json") {
       logger.info(
         chalk.green("\n🎉 No contacts with generic names found!")
       );
@@ -1168,7 +1193,7 @@ async function analyzeGenericNames(contactsService: ContactsService, args: strin
     }
 
     if (options.format === "json") {
-      logger.info(JSON.stringify(result, null, 2));
+      console.log(JSON.stringify(result, null, 2));
     } else {
       logger.info(chalk.bold("\nContacts with Generic Surnames:"));
       logger.info("─".repeat(100));
@@ -1231,7 +1256,7 @@ async function analyzeImportedContacts(contactsService: ContactsService, args: s
       `Found ${result.importedContacts} potential imported contact(s)`
     );
 
-    if (result.importedContacts === 0) {
+    if (result.importedContacts === 0 && options.format !== "json") {
       logger.info(
         chalk.green("\n🎉 No problematic imported contacts found!")
       );
@@ -1239,7 +1264,7 @@ async function analyzeImportedContacts(contactsService: ContactsService, args: s
     }
 
     if (options.format === "json") {
-      logger.info(JSON.stringify(result, null, 2));
+      console.log(JSON.stringify(result, null, 2));
     } else {
       logger.info(chalk.bold("\nImported Contacts Analysis:"));
       logger.info("─".repeat(100));
@@ -1323,7 +1348,7 @@ async function detectMarketing(contactsService: ContactsService, args: string[])
       `Found ${result.marketingContacts} marketing contact(s)`
     );
 
-    if (result.marketingContacts === 0) {
+    if (result.marketingContacts === 0 && options.format !== "json") {
       logger.info(
         chalk.green("\n🎉 No marketing contacts found!")
       );
@@ -1331,7 +1356,7 @@ async function detectMarketing(contactsService: ContactsService, args: string[])
     }
 
     if (options.format === "json") {
-      logger.info(JSON.stringify(result, null, 2));
+      console.log(JSON.stringify(result, null, 2));
     } else {
       logger.info(chalk.bold("\nDetected Marketing Contacts:"));
       logger.info("─".repeat(120));

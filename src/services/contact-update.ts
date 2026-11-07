@@ -16,6 +16,36 @@ export interface ContactFieldChange {
   newValue: string;
 }
 
+export function parseContactUpdate(args: string[]) {
+  const fieldArgs: string[] = [];
+  const seen = new Set<string>();
+  let ifMatch: string | undefined;
+  let dryRun = false;
+  let json = false;
+  for (let i = 0; i < args.length; i++) {
+    const flag = args[i]!;
+    if (["--dry-run", "--if-match", "--format", "-f"].includes(flag)) {
+      const canonical = flag === "-f" ? "--format" : flag;
+      if (seen.has(canonical)) throw new ArgumentError(`Duplicate ${canonical}`);
+      seen.add(canonical);
+      if (flag === "--dry-run") { dryRun = true; continue; }
+      const value = args[++i];
+      if (!value || value.startsWith("--")) throw new ArgumentError(`Supply a value for ${flag}`);
+      if (flag === "--if-match") ifMatch = value;
+      else {
+        if (value !== "json") throw new ArgumentError("Update --format must be json");
+        json = true;
+      }
+    } else {
+      fieldArgs.push(flag);
+      if (flag !== "--confirm" && args[i + 1] !== undefined && !args[i + 1]!.startsWith("--")) {
+        fieldArgs.push(args[++i]!);
+      }
+    }
+  }
+  return { changes: parseContactChanges(fieldArgs), dryRun, ifMatch, json };
+}
+
 export function parseContactChanges(args: string[]): ContactFieldChange[] {
   const values = new Map<string, string>();
   for (let i = 0; i < args.length; i++) {
@@ -47,7 +77,10 @@ export function parseContactChanges(args: string[]): ContactFieldChange[] {
 }
 
 /** Compare every expectation against the same snapshot before constructing a write. */
-export function buildContactUpdate(current: Person, changes: ContactFieldChange[]) {
+export function buildContactUpdate(current: Person, changes: ContactFieldChange[], ifMatch?: string) {
+  if (ifMatch !== undefined && current.etag !== ifMatch) {
+    throw new ArgumentError("Contact version does not match --if-match; read it again before updating");
+  }
   if (!changes.length) throw new ArgumentError("Supply at least one old/new field pair");
   const person: Person = { etag: current.etag, metadata: current.metadata };
   const mask = new Set<string>();

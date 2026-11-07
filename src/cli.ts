@@ -214,6 +214,9 @@ Examples:
   gwork contacts update people/123 --old-email old@example.com --email new@example.com --confirm
   Update fields: first-name, last-name, email, phone, organization, job-title.
   Each --<field> requires --old-<field>; use an empty old value for an unset field.
+  --dry-run validates and previews without writing (no --confirm needed).
+  --if-match <etag> requires the top-level etag from get --format json or a preview.
+  --format json returns JSON on stdout, with progress/authentication messages on stderr.
   gwork contacts profile
   gwork contacts stats
 `);

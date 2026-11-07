@@ -387,6 +387,24 @@ and phone entries are replaced individually, preserving other entries and labels
 The contact's version metadata is retained in the write, and only edited field
 groups are sent. Existing scripts must supply the old values; `--confirm` is still required.
 
+Preview an edit without writing or requiring confirmation:
+
+```bash
+gwork contacts update people/CONTACT_ID --old-job-title "Developer" \
+  --job-title "Senior Developer" --dry-run --format json
+```
+
+The preview validates old values against a fresh read and returns `changes`,
+`updatePersonFields`, and the contact's top-level `etag`. Apply the same edit with
+`--confirm --if-match '<etag-from-preview>'` to require that reviewed version.
+A stale ETag aborts both previews and writes; it does not replace the old-value
+checks. Dry-run does not reserve the contact. Writes retain the source version
+metadata from the validated read.
+
+Contacts JSON output (`--format json` or `-f json`) goes to stdout; authentication
+and progress messages go to stderr. Empty lists return `[]`. Updates also support
+JSON output, returning the updated contact and its new version metadata.
+
 **Group Management:**
 ```bash
 gwork contacts groups                                # List all groups

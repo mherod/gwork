@@ -31,6 +31,7 @@ void mock.module("../../../src/utils/command-error-handler.ts", () => ({
 }));
 
 import { handleContactsCommand } from "../../../src/commands/contacts.ts";
+import { logger } from "../../../src/utils/logger.ts";
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -159,7 +160,60 @@ describe("handleContactsCommand re-auth retry", () => {
     await handleContactsCommand("update", ["people/123", "--old-phone", "123", "--phone", "456"], "default", factory);
     expect(update).not.toHaveBeenCalled();
     await handleContactsCommand("update", ["people/123", "--old-phone", "123", "--phone", "456", "--confirm"], "default", factory);
-    expect(update).toHaveBeenCalledWith("people/123", [{ field: "phone", oldValue: "123", newValue: "456" }]);
+    expect(update).toHaveBeenCalledWith("people/123", [{ field: "phone", oldValue: "123", newValue: "456" }], undefined);
+  });
+
+  it("previews without confirmation or writing, and emits only JSON on stdout", async () => {
+    const update = mock(async () => ({}));
+    const result = { dryRun: true, resourceName: "people/123", etag: "v1", changes: [], updatePersonFields: "phoneNumbers" };
+    const preview = mock(async () => result);
+    const stderr = spyOn(console, "error").mockImplementation(() => {});
+    const config = logger.getConfig();
+    try {
+      const factory = () => ({ initialize: async () => { logger.info("Using saved token"); },
+        previewContactUpdate: preview, updateContactFields: update }) as unknown as ContactsService;
+      await handleContactsCommand("update", ["people/123", "--old-phone", "123", "--phone", "456", "--dry-run", "--if-match", "v1", "--format", "json"], "default", factory);
+      expect(update).not.toHaveBeenCalled();
+      expect(preview).toHaveBeenCalledWith("people/123", [{ field: "phone", oldValue: "123", newValue: "456" }], "v1");
+      expect(consoleLogSpy.mock.calls).toEqual([[JSON.stringify(result, null, 2)]]);
+      expect(stderr).toHaveBeenCalledWith("Using saved token");
+      expect(logger.getConfig()).toEqual(config);
+    } finally { stderr.mockRestore(); }
+  });
+
+  it("returns JSON for empty search results", async () => {
+    const factory = () => ({ initialize: async () => {}, searchContacts: async () => [] }) as unknown as ContactsService;
+    await handleContactsCommand("search", ["missing", "--format", "json"], "default", factory);
+    expect(consoleLogSpy.mock.calls).toEqual([["[]"]]);
+    expect(processExitSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("emits one JSON result for empty lists and analysis reports", async () => {
+    const cases: [string, string, unknown][] = [
+      ["list", "listContacts", []], ["groups", "getContactGroups", []],
+      ["duplicates", "findDuplicates", { totalDuplicates: 0, totalContacts: 0 }],
+      ["find-missing-names", "findContactsWithMissingNames", { contactsWithIssues: 0 }],
+      ["analyze-generic-names", "findContactsWithGenericNames", { contactsWithGenericNames: 0 }],
+      ["analyze-imported", "analyzeImportedContacts", { importedContacts: 0 }],
+      ["detect-marketing", "detectMarketingContacts", { marketingContacts: 0 }],
+    ];
+    for (const [command, method, result] of cases) {
+      consoleLogSpy.mockClear();
+      processExitSpy.mockClear();
+      const factory = () => ({ initialize: async () => {}, [method]: async () => result }) as unknown as ContactsService;
+      await handleContactsCommand(command, ["--format", "json"], "default", factory);
+      expect(consoleLogSpy.mock.calls).toEqual([[JSON.stringify(result, null, 2)]]);
+      expect(processExitSpy).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it("passes if-match to real updates and emits the returned contact as JSON", async () => {
+    const result = { resourceName: "people/123", etag: "v2" };
+    const update = mock(async () => result);
+    const factory = () => ({ initialize: async () => {}, updateContactFields: update }) as unknown as ContactsService;
+    await handleContactsCommand("update", ["people/123", "--old-phone", "123", "--phone", "456", "--if-match", "v1", "--confirm", "--format", "json"], "default", factory);
+    expect(update).toHaveBeenCalledWith("people/123", [{ field: "phone", oldValue: "123", newValue: "456" }], "v1");
+    expect(consoleLogSpy.mock.calls).toEqual([[JSON.stringify(result, null, 2)]]);
   });
 
   it("calls fatalExit when the re-auth retry also fails (max-attempt guard)", async () => {

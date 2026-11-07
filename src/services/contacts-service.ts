@@ -450,26 +450,8 @@ export class ContactsService extends BaseService {
     }
   }
 
-  /**
-   * Updates an existing contact.
-   *
-   * @param resourceName - Contact resource name to update
-   * @param contactData - Fields to update (same as createContact)
-   * @returns Updated Person object
-   * @throws {NotFoundError} If contact not found
-   * @throws {ValidationError} If email format is invalid
-   * @throws {PermissionDeniedError} If user lacks permissions
-   * @throws {InitializationError} If service not initialized
-   *
-   * @example
-   * ```typescript
-   * const updated = await contacts.updateContact("people/123", {
-   *   email: "newemail@example.com",
-   *   phone: "+1987654321"
-   * });
-   * ```
-   */
-  async updateContactFields(resourceName: string, changes: ContactFieldChange[]): Promise<Person> {
+  /** Validate a proposed edit against one fresh snapshot, retaining its version metadata. */
+  private async prepareContactUpdate(resourceName: string, changes: ContactFieldChange[], ifMatch?: string) {
     await this.initialize();
     this.ensureInitialized();
     validateResourceId(resourceName, "resourceName");
@@ -478,12 +460,28 @@ export class ContactsService extends BaseService {
     }
     const fullResourceName = this.parseResourceName(resourceName);
     const current = await this.getContact(fullResourceName);
-    const { person, updatePersonFields } = buildContactUpdate(current, changes);
+    const { person, updatePersonFields } = buildContactUpdate(current, changes, ifMatch);
+    return { resourceName: fullResourceName, person, updatePersonFields };
+  }
+
+  async previewContactUpdate(resourceName: string, changes: ContactFieldChange[], ifMatch?: string) {
+    const prepared = await this.prepareContactUpdate(resourceName, changes, ifMatch);
+    return {
+      dryRun: true,
+      resourceName: prepared.resourceName,
+      etag: prepared.person.etag,
+      changes,
+      updatePersonFields: prepared.updatePersonFields,
+    };
+  }
+
+  async updateContactFields(resourceName: string, changes: ContactFieldChange[], ifMatch?: string): Promise<Person> {
+    const prepared = await this.prepareContactUpdate(resourceName, changes, ifMatch);
     try {
       const result = await this.people!.people.updateContact({
-        resourceName: fullResourceName,
-        requestBody: person,
-        updatePersonFields,
+        resourceName: prepared.resourceName,
+        requestBody: prepared.person,
+        updatePersonFields: prepared.updatePersonFields,
       });
       if (!result || typeof result !== "object" || !("data" in result) || !result.data) {
         throw new Error("No contact data returned");

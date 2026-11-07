@@ -1,8 +1,15 @@
 import { describe, expect, it, mock } from "bun:test";
-import { buildContactUpdate, parseContactChanges } from "../../../src/services/contact-update.ts";
+import { buildContactUpdate, parseContactChanges, parseContactUpdate } from "../../../src/services/contact-update.ts";
 import { ContactsService } from "../../../src/services/contacts-service.ts";
 
 describe("guarded contact updates", () => {
+  it("rejects missing, empty, duplicate and unsupported update options", () => {
+    for (const options of [["--if-match"], ["--if-match", ""], ["--if-match", "--dry-run"],
+      ["--if-match", "v1", "--if-match", "v2"], ["--dry-run", "--dry-run"],
+      ["--format", "xml"], ["--format", "json", "-f", "json"]]) {
+      expect(() => parseContactUpdate(["--old-phone", "123", "--phone", "456", ...options])).toThrow();
+    }
+  });
   it("requires a pair for every edited field", () => {
     for (const args of [[], ["--email", "new@example.com"], ["--old-email", "old@example.com"],
       ["--phone", "123", "--old-phone"], ["--typo", "x"],
@@ -65,7 +72,18 @@ describe("guarded contact updates", () => {
     );
     expect(failure).toBeInstanceOf(Error);
     expect(update).not.toHaveBeenCalled();
-    await service.updateContactFields("people/123", [{ field: "phone", oldValue: "123", newValue: "456" }]);
+    const changes = [{ field: "phone" as const, oldValue: "123", newValue: "456" }];
+    const preview = await service.previewContactUpdate("people/123", changes, "v1");
+    expect(preview).toEqual({ dryRun: true, resourceName: "people/123", etag: "v1", changes, updatePersonFields: "phoneNumbers" });
+    expect(update).not.toHaveBeenCalled();
+    for (const operation of [() => service.previewContactUpdate("people/123", changes, "stale"),
+      () => service.updateContactFields("people/123", changes, "stale")]) {
+      const error = await operation().then(() => undefined, (err: unknown) => err);
+      expect(error).toBeInstanceOf(Error);
+      expect(String(error)).toContain("version does not match");
+    }
+    expect(update).not.toHaveBeenCalled();
+    await service.updateContactFields("people/123", changes, "v1");
     expect(update).toHaveBeenCalledWith({ resourceName: "people/123", updatePersonFields: "phoneNumbers",
       requestBody: { etag: "v1", metadata: { sources: [{ type: "CONTACT", etag: "s1" }] }, phoneNumbers: [{ value: "456" }] } });
   });
