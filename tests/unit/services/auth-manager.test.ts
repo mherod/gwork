@@ -131,6 +131,7 @@ describe("AuthManager", () => {
   afterEach(() => {
     // Restore OAuth2 constructor — direct assignments aren't auto-restored by bun:test
     google.auth.OAuth2 = originalOAuth2;
+    mock.restore();
   });
 
   describe("cleanupInvalidTokens", () => {
@@ -469,13 +470,14 @@ describe("AuthManager", () => {
         },
       }));
 
-      // Should fall through to authenticateAndSave which will fail
+      // Complete the fallback sign-in with this test's own callback.
+      mockHttpServerSuccess();
       await authManager.getAuthClient({
         service: "gmail",
         account: "default",
         requiredScopes: ["https://www.googleapis.com/auth/gmail.readonly"],
         credentialsPath,
-      }).catch(() => {});
+      });
 
       expect(mockTokenStore.deleteToken).not.toHaveBeenCalledWith("gmail", "default");
       expect(mockLogger.warn).toHaveBeenCalledWith(
@@ -520,12 +522,13 @@ describe("AuthManager", () => {
         },
       }));
 
+      mockHttpServerSuccess();
       await localManager.getAuthClient({
         service: "gmail",
         account: "default",
         requiredScopes: ["https://www.googleapis.com/auth/gmail.readonly"],
         credentialsPath,
-      }).catch(() => {});
+      });
 
       // Should NOT delete token for transient errors
       expect(localStore.deleteToken).not.toHaveBeenCalledWith("gmail", "default");
@@ -596,7 +599,7 @@ describe("AuthManager", () => {
       );
     });
 
-    it("should throw immediately on auth errors (invalid_grant)", async () => {
+    it("reauthenticates without retrying a revoked token", async () => {
       const validToken: TokenData = {
         service: "gmail",
         account: "default",
@@ -627,12 +630,13 @@ describe("AuthManager", () => {
         },
       }));
 
+      mockHttpServerSuccess();
       await authManager.getAuthClient({
         service: "gmail",
         account: "default",
         requiredScopes: ["https://www.googleapis.com/auth/gmail.readonly"],
         credentialsPath,
-      }).catch(() => {});
+      });
 
       // Should NOT retry — only one getAccessToken call
       expect(mockAuthClient.getAccessToken.mock.calls.length).toBe(1);
@@ -872,6 +876,7 @@ describe("AuthManager", () => {
         },
       }));
 
+      mockHttpServerSuccess();
       await authManager.getAuthClient({
         service: "gmail",
         account: "default",

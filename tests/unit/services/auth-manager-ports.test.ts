@@ -11,7 +11,6 @@ import type { Logger } from "../../../src/utils/logger.ts";
 
 // These tests bind real loopback sockets, but never open a browser, contact
 // Google, read credentials from disk, or instantiate the real token store.
-const realCreateServer = http.createServer;
 const originalOAuth2 = google.auth.OAuth2;
 const authOptions = {
   service: "gmail", account: "fixture", requiredScopes: ["mail"],
@@ -45,7 +44,7 @@ describe("OAuth callback ports", () => {
   }
 
   async function occupyPort() {
-    const server = realCreateServer();
+    const server = new http.Server();
     servers.push(server);
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);
@@ -76,7 +75,8 @@ describe("OAuth callback ports", () => {
     const logger = { info: mock(() => {}), warn: mock(() => {}), error: mock(() => {}), debug: mock(() => {}) };
     manager = new AuthManager({ tokenStore: store as unknown as TokenStore, logger: logger as unknown as Logger });
     spyOn(http, "createServer").mockImplementation((handler: http.RequestListener) => {
-      const server = realCreateServer(handler);
+      // Construct the server without calling the factory this suite spies on.
+      const server = new http.Server(handler);
       servers.push(server);
       return server;
     });
