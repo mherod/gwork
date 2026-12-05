@@ -171,7 +171,8 @@ Usage:
   gwork contacts <command> [options]
 
 Basic Commands:
-  list [options]                              List contacts
+  list [--all | -n <limit>] [--scope saved|connections]
+                                              List contacts (default: first 50 connections)
   get <resourceName>                          Get a specific contact
   search <query>                              Search contacts
   find-email <email>                          Find contact by email
@@ -194,12 +195,14 @@ Batch Operations:
 
 Advanced:
   profile                                     Get your profile information
-  stats                                       Show contact statistics
-  duplicates [options]                        Find duplicate contacts
+  stats [--format json]                       Show connection and My Contacts counts
+  duplicates [options]                        Scan all connections for shared contact details
+  merge <target> <source...> [--dry-run | --confirm]
+                                              Preview or copy details into the target; keep sources
   find-missing-names                          Find contacts with missing names
   analyze-generic-names                       Find contacts with generic names
   analyze-imported                            Analyze imported contacts
-  detect-marketing [options]                  Find/remove marketing contacts
+  detect-marketing [options]                  Find marketing candidates for review
 
 Options:
   -h, --help                                  Show this help message
@@ -207,6 +210,7 @@ ${accountHelp}
 
 Examples:
   gwork contacts list -n 100
+  gwork contacts list --all --scope saved --format json
   gwork contacts list --account work@example.com
   gwork contacts search "john"
   gwork contacts find-email "john@example.com"
@@ -219,6 +223,8 @@ Examples:
   --format json returns JSON on stdout, with progress/authentication messages on stderr.
   gwork contacts profile
   gwork contacts stats
+  gwork contacts duplicates --criteria email,phone,name --show-details
+  gwork contacts merge people/123 people/456 --dry-run --format json
 `);
 }
 

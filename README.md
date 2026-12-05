@@ -359,8 +359,10 @@ gwork cal date --add 7 --days                       # Add 7 days to now
 
 **List & Search:**
 ```bash
-gwork contacts list                           # List all contacts
+gwork contacts list                           # List the first 50 connections
 gwork contacts list -n 50                     # List 50 contacts
+gwork contacts list --all                     # Follow every People API page
+gwork contacts list --all --scope saved --format json
 gwork contacts search "john"                  # Search by name
 gwork contacts find-email "john@example.com"  # Find by email
 gwork contacts get <resourceName>             # Get contact details
@@ -426,17 +428,33 @@ gwork contacts batch-delete <id1> <id2> <id3> --confirm
 **Account & Analytics:**
 ```bash
 gwork contacts profile                        # Your profile info
-gwork contacts stats                          # Contact statistics
+gwork contacts stats --format json            # Connection and My Contacts counts
 ```
+
+The default scope includes every People API connection. Use `--scope saved` for
+members of Google's My Contacts group, which backs the main Contacts list. Statistics
+report both populations, along with the number of cards with no email or phone.
+Photo counts exclude default avatars.
 
 **Advanced Operations - Duplicate Detection:**
 ```bash
-gwork contacts duplicates                     # Find duplicate contacts
-gwork contacts duplicates --threshold 85      # More strict matching
-gwork contacts merge <contact1> <contact2> --confirm
-gwork contacts auto-merge --dry-run           # Preview before merging
-gwork contacts auto-merge --confirm           # Merge all duplicates
+gwork contacts duplicates --show-details     # Review shared emails and phones
+gwork contacts duplicates --criteria email,phone,name --threshold 85
+gwork contacts merge <target> <source> --dry-run --format json
+gwork contacts merge <target> <source> --confirm --if-match '<target-etag>'
 ```
+
+Duplicate scans read every page by default and check all saved email and phone
+fields. Use `--max-results` to cap the number of cards scanned. The evidence
+indicates whether cards share an identifier, have similar names, or both. JSON
+retains the `confidence` field as a value-match score. An exact shared identifier
+scores 100 even when it belongs to a switchboard, household, or role inbox.
+
+A merge previews by default. With `--confirm`, gwork adds emails, phones, and
+postal addresses to the target and keeps every source card. Source labels and
+other source fields stay on those cards. Use the target ETag from the preview
+to reject a changed target at confirmation time. The legacy `auto-merge`
+command now lists candidates for review.
 
 **Advanced Operations - Data Quality:**
 ```bash
@@ -447,11 +465,12 @@ gwork contacts analyze-imported               # Find imported/stale contacts
 
 **Advanced Operations - Marketing Detection:**
 ```bash
-gwork contacts detect-marketing               # Find marketing contacts
-gwork contacts detect-marketing --threshold 50 # Stricter threshold
-gwork contacts detect-marketing --delete --dry-run  # Preview deletion
-gwork contacts detect-marketing --delete --confirm  # Remove marketing contacts
+gwork contacts detect-marketing --format json # Find candidates and their resource IDs
+gwork contacts delete <reviewed-id> --confirm
 ```
+
+Marketing detection reports candidates for review. Delete specific contact IDs
+after checking each card.
 
 ### Drive (Google Drive) - 10 Commands
 

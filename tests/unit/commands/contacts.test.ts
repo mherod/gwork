@@ -6,8 +6,8 @@
  * and (3) retry the command. All other errors must route through fatalExit (logServiceError
  * + process.exit(1)) rather than propagating as thrown exceptions.
  *
- * Note: contacts "stats" calls process.exit(0) on success. The exit spy is
- * installed in beforeEach to prevent the test process from terminating.
+ * Some contact commands call process.exit on completion. The exit spy keeps
+ * those calls from terminating the test process.
  */
 
 import { describe, it, expect, mock, beforeEach, afterEach, spyOn } from "bun:test";
@@ -69,10 +69,13 @@ describe("handleContactsCommand re-auth retry", () => {
   let originalGetInstance: typeof TokenStore.getInstance;
   let deleteTokenCalls: [string, string][];
   let consoleLogSpy: ReturnType<typeof spyOn>;
+  let stdout: string[];
+  let stdoutWriteSpy: ReturnType<typeof spyOn>;
   let processExitSpy: ReturnType<typeof spyOn>;
 
   beforeEach(() => {
     deleteTokenCalls = [];
+    stdout = [];
     logServiceErrorCalls.length = 0;
     originalGetInstance = TokenStore.getInstance;
     TokenStore.getInstance = () =>
@@ -83,6 +86,11 @@ describe("handleContactsCommand re-auth retry", () => {
         },
       }) as unknown as TokenStore;
     consoleLogSpy = spyOn(console, "log").mockImplementation(() => {});
+    stdoutWriteSpy = spyOn(process.stdout, "write").mockImplementation((chunk, callback) => {
+      stdout.push(String(chunk));
+      if (typeof callback === "function") callback();
+      return true;
+    });
     // Prevent contacts/getStats from terminating the test process.
     processExitSpy = spyOn(process, "exit").mockImplementation(() => undefined as never);
   });
@@ -90,6 +98,7 @@ describe("handleContactsCommand re-auth retry", () => {
   afterEach(() => {
     TokenStore.getInstance = originalGetInstance;
     consoleLogSpy.mockRestore();
+    stdoutWriteSpy.mockRestore();
     processExitSpy.mockRestore();
   });
 
@@ -199,12 +208,87 @@ describe("handleContactsCommand re-auth retry", () => {
     ];
     for (const [command, method, result] of cases) {
       consoleLogSpy.mockClear();
+      stdout.length = 0;
       processExitSpy.mockClear();
       const factory = () => ({ initialize: async () => {}, [method]: async () => result }) as unknown as ContactsService;
       await handleContactsCommand(command, ["--format", "json"], "default", factory);
-      expect(consoleLogSpy.mock.calls).toEqual([[JSON.stringify(result, null, 2)]]);
-      expect(processExitSpy).toHaveBeenCalledTimes(1);
+      const piped = ["list", "duplicates"].includes(command);
+      if (piped) expect(stdout).toEqual([JSON.stringify(result, null, 2) + "\n"]);
+      else expect(consoleLogSpy.mock.calls).toEqual([[JSON.stringify(result, null, 2)]]);
+      expect(processExitSpy).toHaveBeenCalledTimes(["list", "duplicates"].includes(command) ? 0 : 1);
     }
+  });
+
+  it("pages full and saved lists while retaining the original bounded list by default", async () => {
+    const listContacts = mock(async () => []);
+    const listAllContacts = mock(async () => []);
+    const factory = () => ({
+      initialize: async () => {}, listContacts, listAllContacts,
+    }) as unknown as ContactsService;
+
+    await handleContactsCommand("list", ["-f", "json"], "default", factory);
+    await handleContactsCommand("list", ["--all", "--scope", "saved", "-f", "json"], "default", factory);
+    await handleContactsCommand("list", ["-n", "1500", "-f", "json"], "default", factory);
+    await handleContactsCommand("list", ["--all", "-n", "20"], "default", factory);
+    await handleContactsCommand("list", ["--scope", "other"], "default", factory);
+
+    expect(listContacts.mock.calls).toEqual([[{ pageSize: 50 }]]);
+    expect(listAllContacts.mock.calls).toEqual([
+      [undefined, { maxResults: undefined, savedOnly: true }],
+      [undefined, { maxResults: 1500, savedOnly: false }],
+    ]);
+    expect(processExitSpy.mock.calls.map(([code]) => code)).toEqual([1, 1]);
+  });
+
+  it("reports the main-list count separately and excludes default photos and blank values", async () => {
+    const membership = { contactGroupMembership: { contactGroupResourceName: "contactGroups/myContacts" } };
+    const factory = () => ({
+      initialize: async () => {},
+      listAllContacts: async () => [
+        { memberships: [membership], emailAddresses: [{ value: "person@example.com" }], photos: [{ default: true, url: "https://example.com/avatar" }] },
+        { memberships: [membership], phoneNumbers: [{ value: " " }] },
+        { phoneNumbers: [{ value: "+441234567890" }], nicknames: [{ value: "Sam" }], photos: [{ url: "https://example.com/photo" }] },
+      ],
+      getContactGroups: async () => [],
+    }) as unknown as ContactsService;
+
+    await handleContactsCommand("stats", ["--format", "json"], "default", factory);
+    expect(JSON.parse(stdout[0]!)).toEqual({
+      totalContacts: 3, savedContacts: 2, contactsOutsideMainList: 1, totalGroups: 0,
+      contactsWithEmails: 1, contactsWithPhones: 1, contactsWithPhotos: 1,
+      contactsWithoutEmailOrPhone: 1, contactsWithDetailsButNoIdentity: 1,
+    });
+  });
+
+  it("previews selected merges by default and requires confirmation for a copy", async () => {
+    const mergeContacts = mock(async () => ({ additions: {}, target: "people/c1", sources: ["people/c2"] }));
+    const factory = () => ({ initialize: async () => {}, mergeContacts }) as unknown as ContactsService;
+    await handleContactsCommand("merge", ["people/c1", "people/c2", "-f", "json"], "default", factory);
+    await handleContactsCommand("merge", ["people/c1", "people/c2", "--confirm", "--if-match", "v1", "-f", "json"], "default", factory);
+    await handleContactsCommand("merge", ["people/c1", "people/c2", "--confirm", "--dry-run"], "default", factory);
+    await handleContactsCommand("merge", ["people/c1", "people/c2", "--confirm", "--format", "typo"], "default", factory);
+    expect(mergeContacts.mock.calls).toEqual([
+      [["people/c2"], "people/c1", { dryRun: true, ifMatch: undefined }],
+      [["people/c2"], "people/c1", { dryRun: false, ifMatch: "v1" }],
+    ]);
+    expect(processExitSpy.mock.calls.map(([code]) => code)).toEqual([1, 1]);
+  });
+
+  it("keeps automatically detected candidates read-only in both output formats", async () => {
+    const findDuplicates = mock(async () => ({ duplicates: [], totalDuplicates: 0, totalContacts: 1700 }));
+    const detectMarketingContacts = mock(async () => ({ contacts: [], marketingContacts: 0 }));
+    const factory = () => ({
+      initialize: async () => {}, findDuplicates, detectMarketingContacts,
+    }) as unknown as ContactsService;
+    await handleContactsCommand("auto-merge", ["--dry-run", "-f", "json"], "default", factory);
+    for (const format of ["table", "json"]) {
+      await handleContactsCommand("auto-merge", ["--confirm", "-f", format], "default", factory);
+      await handleContactsCommand("detect-marketing", ["--cleanup", "--confirm", "-f", format], "default", factory);
+      await handleContactsCommand("detect-marketing", ["--delete", "--confirm", "-f", format], "default", factory);
+    }
+    expect(findDuplicates.mock.calls).toEqual([[{ criteria: undefined, threshold: undefined, maxResults: undefined }]]);
+    expect(detectMarketingContacts).not.toHaveBeenCalled();
+    expect(processExitSpy.mock.calls.map(([code]) => code)).toEqual([1, 1, 1, 1, 1, 1]);
   });
 
   it("passes if-match to real updates and emits the returned contact as JSON", async () => {
@@ -240,6 +324,31 @@ describe("handleContactsCommand re-auth retry", () => {
     expect(callCount).toBe(2); // first attempt + one re-auth retry, no more
     exitSpy.mockRestore();
   });
+});
+
+it("flushes a full contact list as valid JSON when stdout is piped", async () => {
+  const commandModule = new URL("../../../src/commands/contacts.ts", import.meta.url).href;
+  const script = `
+    import { handleContactsCommand } from ${JSON.stringify(commandModule)};
+    const contacts = Array.from({ length: 1500 }, (_, i) => ({
+      resourceName: "people/contact" + i, biographies: [{ value: "a".repeat(2048) }]
+    }));
+    await handleContactsCommand("list", ["--all", "--format", "json"], "default", () => ({
+      initialize: async () => {},
+      listAllContacts: async () => contacts,
+    }));
+  `;
+  const proc = Bun.spawn([process.execPath, "-e", script], { stdout: "pipe", stderr: "pipe" });
+  const [stdout, stderr] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+  ]);
+  await proc.exited;
+  expect(proc.exitCode).toBe(0);
+  expect(stderr).toContain("Found 1500 contact(s)");
+  const rows = JSON.parse(stdout);
+  expect(rows).toHaveLength(1500);
+  expect(rows[1499].resourceName).toBe("people/contact1499");
 });
 
 // ---------------------------------------------------------------------------

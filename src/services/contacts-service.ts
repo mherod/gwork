@@ -14,6 +14,7 @@ import {
   validateResourceId,
 } from "./validators.ts";
 import { ContactMatcher } from "./contact-matcher.ts";
+import { buildContactMerge } from "./contact-merge.ts";
 import { ContactAnalyzer } from "./contact-analyzer.ts";
 import { ContactGroupManager } from "./contact-group-manager.ts";
 import type {
@@ -27,6 +28,7 @@ import type {
 import type { people_v1 } from "googleapis";
 import { buildContactUpdate } from "./contact-update.ts";
 import type { ContactFieldChange } from "./contact-update.ts";
+import { ArgumentError } from "./errors.ts";
 
 export interface ContactsServiceDeps {
   matcher?: ContactMatcher;
@@ -34,7 +36,13 @@ export interface ContactsServiceDeps {
 }
 
 /** Maximum `pageSize` the People API accepts for people.connections.list. */
-const CONTACTS_MAX_PAGE_SIZE = 1000;
+export const CONTACTS_MAX_PAGE_SIZE = 1000;
+
+export function isSavedContact(person: Person): boolean {
+  return person.memberships?.some((membership) =>
+    membership.contactGroupMembership?.contactGroupResourceName === "contactGroups/myContacts"
+  ) ?? false;
+}
 
 export class ContactsService extends BaseService {
   private people: PeopleClient | null = null;
@@ -49,6 +57,8 @@ export class ContactsService extends BaseService {
     "birthdays",
     "relations",
     "metadata",
+    "memberships",
+    "nicknames",
   ].join(",");
 
   /** Minimal fields needed for duplicate detection — avoids fetching unused field groups. */
@@ -138,9 +148,7 @@ export class ContactsService extends BaseService {
 
     const { pageSize = 50, pageToken = null, sortOrder = "LAST_NAME_ASCENDING", personFields } = options;
 
-    if (pageSize > 0) {
-      validatePageSize(pageSize, 2000);
-    }
+    validatePageSize(pageSize, CONTACTS_MAX_PAGE_SIZE);
 
     try {
       return await withRetry(
@@ -173,7 +181,8 @@ export class ContactsService extends BaseService {
    *
    * @param personFields - Comma-separated fields to request; defaults to the
    *   service defaults
-   * @returns Every Person in the account's connections
+   * @param options - Optional result cap and My Contacts membership filter.
+   * @returns Matching contacts in API sort order
    *
    * @example
    * ```typescript
@@ -181,12 +190,23 @@ export class ContactsService extends BaseService {
    * console.log(`${all.length} contacts`);
    * ```
    */
-  async listAllContacts(personFields?: string): Promise<Person[]> {
+  async listAllContacts(
+    personFields?: string,
+    { maxResults, savedOnly = false }: { maxResults?: number; savedOnly?: boolean } = {}
+  ): Promise<Person[]> {
+    if (maxResults !== undefined && (!Number.isSafeInteger(maxResults) || maxResults < 1)) {
+      throw new ArgumentError("Maximum contacts must be a positive integer");
+    }
     await this.initialize();
     this.ensureInitialized();
 
-    const fields = personFields ?? this.DEFAULT_PERSON_FIELDS;
+    const fields = new Set((personFields ?? this.DEFAULT_PERSON_FIELDS).split(","));
+    if (savedOnly) fields.add("memberships");
+    const personFieldMask = [...fields].join(",");
+    const limit = maxResults ?? Infinity;
+    const pageSize = Math.min(CONTACTS_MAX_PAGE_SIZE, limit);
     const all: Person[] = [];
+    const seen = new Set<string>();
     let pageToken: string | undefined;
 
     try {
@@ -195,15 +215,21 @@ export class ContactsService extends BaseService {
           async () =>
             await this.people!.people.connections.list({
               resourceName: "people/me",
-              pageSize: CONTACTS_MAX_PAGE_SIZE,
+              pageSize,
               pageToken,
-              personFields: fields,
+              personFields: personFieldMask,
               sortOrder: "LAST_NAME_ASCENDING",
             }),
           { maxRetries: 3 }
         );
 
-        all.push(...(result.data.connections || []));
+        for (const contact of result.data.connections ?? []) {
+          if (savedOnly && !isSavedContact(contact)) continue;
+          if (contact.resourceName && seen.has(contact.resourceName)) continue;
+          if (contact.resourceName) seen.add(contact.resourceName);
+          all.push(contact);
+          if (all.length === limit) return all;
+        }
         pageToken = result.data.nextPageToken || undefined;
       } while (pageToken);
 
@@ -229,7 +255,7 @@ export class ContactsService extends BaseService {
    * const contact2 = await contacts.getContact("1234567890"); // Auto-prefixes
    * ```
    */
-  async getContact(resourceName: string): Promise<Person> {
+  async getContact(resourceName: string, contactOnly = false): Promise<Person> {
     await this.initialize();
     this.ensureInitialized();
     validateResourceId(resourceName, "resourceName");
@@ -240,6 +266,7 @@ export class ContactsService extends BaseService {
       const result = await this.people!.people.get({
         resourceName: fullResourceName,
         personFields: this.DEFAULT_PERSON_FIELDS,
+        ...(contactOnly ? { sources: ["READ_SOURCE_TYPE_CONTACT"] } : {}),
       });
 
       if (!result.data) {
@@ -459,7 +486,7 @@ export class ContactsService extends BaseService {
       if (change.field === "email") validateEmail(change.newValue);
     }
     const fullResourceName = this.parseResourceName(resourceName);
-    const current = await this.getContact(fullResourceName);
+    const current = await this.getContact(fullResourceName, true);
     const { person, updatePersonFields } = buildContactUpdate(current, changes, ifMatch);
     return { resourceName: fullResourceName, person, updatePersonFields };
   }
@@ -477,86 +504,16 @@ export class ContactsService extends BaseService {
 
   async updateContactFields(resourceName: string, changes: ContactFieldChange[], ifMatch?: string): Promise<Person> {
     const prepared = await this.prepareContactUpdate(resourceName, changes, ifMatch);
-    try {
-      const result = await this.people!.people.updateContact({
-        resourceName: prepared.resourceName,
-        requestBody: prepared.person,
-        updatePersonFields: prepared.updatePersonFields,
-      });
-      if (!result || typeof result !== "object" || !("data" in result) || !result.data) {
-        throw new Error("No contact data returned");
-      }
-      return result.data;
-    } catch (error: unknown) {
-      handleGoogleApiError(error, "update contact");
-    }
+    return this.writeContactUpdate(prepared.resourceName, prepared.person, prepared.updatePersonFields);
   }
 
-  async updateContact(
-    resourceName: string,
-    contactData: CreateContactOptions
-  ): Promise<Person> {
-    await this.initialize();
-    this.ensureInitialized();
-    validateResourceId(resourceName, "resourceName");
-
-    // Validate email if provided
-    if (contactData.email) {
-      validateEmail(contactData.email);
-    }
-
-    const fullResourceName = this.parseResourceName(resourceName);
-
-    // Get current contact
-    const currentContact = await this.getContact(fullResourceName);
-
-    // Build updated person object (typed, no 'as any')
-    const person: Partial<Person> = { ...currentContact };
-
-    if (contactData.firstName || contactData.lastName) {
-      person.names = person.names || [];
-      person.names[0] = person.names[0] || {};
-      if (contactData.firstName) person.names[0].givenName = contactData.firstName;
-      if (contactData.lastName) person.names[0].familyName = contactData.lastName;
-    }
-
-    if (contactData.nickname) {
-      person.nicknames = [{ value: contactData.nickname }];
-    }
-
-    if (contactData.email) {
-      person.emailAddresses = [{ value: contactData.email }];
-    }
-
-    if (contactData.phone) {
-      person.phoneNumbers = [{ value: contactData.phone }];
-    }
-
-    if (contactData.organization) {
-      person.organizations = person.organizations || [];
-      person.organizations[0] = person.organizations[0] || {};
-      person.organizations[0].name = contactData.organization;
-      if (contactData.jobTitle) {
-        person.organizations[0].title = contactData.jobTitle;
-      }
-    }
-
-    if (contactData.address) {
-      person.addresses = [{ formattedValue: contactData.address }];
-    }
-
-    if (contactData.biography) {
-      person.biographies = [{ value: contactData.biography }];
-    }
-
+  private async writeContactUpdate(resourceName: string, person: Person, updatePersonFields: string): Promise<Person> {
     try {
       const result = await this.people!.people.updateContact({
-        resourceName: fullResourceName,
-        requestBody: person as people_v1.Schema$Person,
-        updatePersonFields: this.DEFAULT_PERSON_FIELDS,
+        resourceName,
+        requestBody: person,
+        updatePersonFields,
       });
-
-      // Handle the union return type - result could be void or response
       if (!result || typeof result !== "object" || !("data" in result) || !result.data) {
         throw new Error("No contact data returned");
       }
@@ -868,239 +825,59 @@ export class ContactsService extends BaseService {
 
   // ============= DUPLICATE DETECTION =============
 
-  /**
-   * Finds duplicate contacts using multiple detection strategies.
-   *
-   * Uses three-phase detection:
-   * 1. Exact email matches (100% confidence)
-   * 2. Exact phone matches (100% confidence)
-   * 3. Fuzzy name matching using Levenshtein distance (configurable threshold)
-   *
-   * @param options - Detection options
-   * @param options.criteria - Detection criteria: "email", "phone", "name" (default: all)
-   * @param options.threshold - Name similarity threshold 0-100 (default: 80)
-   * @param options.maxResults - Max contacts to analyze (default: 1000)
-   *
-   * @returns Object with duplicates array, total counts, and confidence scores
-   * @throws {ValidationError} If threshold or maxResults are invalid
-   * @throws {InitializationError} If service not initialized
-   *
-   * @example
-   * ```typescript
-   * // Find all duplicates
-   * const result = await contacts.findDuplicates();
-   *
-   * // Find only email duplicates
-   * const emailDups = await contacts.findDuplicates({
-   *   criteria: ["email"],
-   *   threshold: 95
-   * });
-   *
-   * // Find name duplicates with high confidence
-   * const nameDups = await contacts.findDuplicates({
-   *   criteria: ["name"],
-   *   threshold: 90,
-   *   maxResults: 500
-   * });
-   * ```
-   */
+  /** Scans all connections by default. The limit, when set, caps the number of cards scanned. */
   async findDuplicates(options: {
     criteria?: string[];
     threshold?: number;
     maxResults?: number;
-  }): Promise<{
-    duplicates: {
-      type: string;
-      value: string;
-      confidence: number;
-      contacts: Person[];
-    }[];
-    totalDuplicates: number;
-    totalContacts: number;
-  }> {
-    await this.initialize();
-
-    const { maxResults = 1000 } = options;
-
-    // Fetch contacts with only the fields needed for duplicate detection
-    const contacts = await this.listContacts({ pageSize: maxResults, personFields: this.DUPLICATE_DETECTION_FIELDS });
-
-    return this.matcher!.findDuplicates(contacts, {
-      criteria: options.criteria,
-      threshold: options.threshold,
+  } = {}) {
+    const contacts = await this.listAllContacts(this.DUPLICATE_DETECTION_FIELDS, {
+      maxResults: options.maxResults,
     });
+    return this.matcher!.findDuplicates(contacts, options);
   }
 
   /**
-   * Merges multiple source contacts into a target contact.
-   *
-   * Merges:
-   * - Email addresses (deduplicated)
-   * - Phone numbers (deduplicated)
-   * - Addresses (deduplicated)
-   * - Other fields from target contact (preserved)
-   *
-   * @param sourceResourceNames - Array of source contact resource names to merge
-   * @param targetResourceName - Target contact resource name (receives merged data)
-   * @param options - Merge options
-   * @param options.deleteAfterMerge - Delete source contacts after merge (default: true)
-   *
-   * @returns Object with merged contact, source contacts, and deleted contact names
-   * @throws {NotFoundError} If any contact not found
-   * @throws {PermissionDeniedError} If user lacks permissions
-   * @throws {InitializationError} If service not initialized
-   *
-   * @example
-   * ```typescript
-   * const result = await contacts.mergeContacts(
-   *   ["people/456", "people/789"],
-   *   "people/123",
-   *   { deleteAfterMerge: true }
-   * );
-   * console.log(`Merged ${result.sourceContacts.length} contacts`);
-   * ```
+   * Copy selected fields into the target card. Source cards and fields outside
+   * the update mask stay intact, including when a target update fails.
    */
   async mergeContacts(
     sourceResourceNames: string[],
     targetResourceName: string,
-    options: { deleteAfterMerge?: boolean } = {}
-  ): Promise<{
-    mergedContact: Person;
-    sourceContacts: Person[];
-    deletedContacts: string[];
-  }> {
-    await this.initialize();
-    this.ensureInitialized();
-
-    const targetContact = await this.getContact(targetResourceName);
-    const sourceContacts = await Promise.all(
-      sourceResourceNames.map((rn) => this.getContact(rn))
-    );
-
-    // Use matcher to prepare merged data
-    const mergedData = this.matcher!.prepareMergeData(targetContact, sourceContacts);
-
-    // Update target contact with merged data
-    const updated = await this.updateContact(targetResourceName, mergedData as CreateContactOptions);
-
-    // Delete source contacts if requested
-    const toDelete = options.deleteAfterMerge !== false
-      ? sourceContacts.map((c) => c.resourceName).filter((rn): rn is string => Boolean(rn))
-      : [];
-    if (toDelete.length > 0) {
-      await this.batchDeleteContacts(toDelete);
-    }
-    const deletedContacts = toDelete;
-
-    return {
-      mergedContact: updated,
-      sourceContacts,
-      deletedContacts,
-    };
-  }
-
-  /**
-   * Automatically merges duplicate contacts found by findDuplicates().
-   *
-   * @param options - Auto-merge options
-   * @param options.criteria - Detection criteria (default: ["email"])
-   * @param options.threshold - Confidence threshold (default: 95)
-   * @param options.maxResults - Max contacts to analyze (default: 1000)
-   * @param options.dryRun - If true, returns what would be merged without actually merging
-   *
-   * @returns Object with merge operation count and results
-   * @throws {InitializationError} If service not initialized
-   *
-   * @example
-   * ```typescript
-   * // Dry run to see what would be merged
-   * const dryRun = await contacts.autoMergeDuplicates({ dryRun: true });
-   * console.log(`Would merge ${dryRun.mergeOperations} groups`);
-   *
-   * // Actually merge duplicates
-   * const result = await contacts.autoMergeDuplicates({
-   *   criteria: ["email"],
-   *   threshold: 95
-   * });
-   * ```
-   */
-  async autoMergeDuplicates(options: {
-    criteria?: string[];
-    threshold?: number;
-    maxResults?: number;
-    dryRun?: boolean;
-  }): Promise<{
-    mergeOperations: number;
-    results?: {
-      target: string;
-      sources: string[];
-      success: boolean;
-      error?: string;
-    }[];
-  }> {
-    const {
-      criteria = ["email"],
-      threshold = 95,
-      maxResults = 1000,
-      dryRun = false,
-    } = options;
-
-    const duplicates = await this.findDuplicates({
-      criteria,
-      threshold,
-      maxResults,
+    { dryRun = true, ifMatch }: { dryRun?: boolean; ifMatch?: string } = {}
+  ) {
+    const requested = [targetResourceName, ...sourceResourceNames].map((name) => {
+      if (!/^(?:people\/)?[\w-]+$/.test(name)) throw new ArgumentError("Invalid contact resource name");
+      return this.parseResourceName(name);
     });
-
-    const results: {
-      target: string;
-      sources: string[];
-      success: boolean;
-      error?: string;
-    }[] = [];
-
-    let mergeCount = 0;
-
-    for (const duplicate of duplicates.duplicates) {
-      if (duplicate.contacts.length < 2) continue;
-
-      const target = duplicate.contacts[0]!;
-      const sources = duplicate.contacts.slice(1);
-
-      if (!target.resourceName) continue;
-
-      const sourceNames = sources
-        .map((c) => c.resourceName)
-        .filter((rn) => rn) as string[];
-
-      if (sourceNames.length === 0) continue;
-
-      if (!dryRun) {
-        try {
-          await this.mergeContacts(sourceNames, target.resourceName, {
-            deleteAfterMerge: true,
-          });
-          results.push({
-            target: target.resourceName,
-            sources: sourceNames,
-            success: true,
-          });
-          mergeCount++;
-        } catch (error) {
-          results.push({
-            target: target.resourceName,
-            sources: sourceNames,
-            success: false,
-            error: error instanceof Error ? error.message : "Unknown error",
-          });
-        }
-      } else {
-        mergeCount++;
-      }
+    if (requested.length < 2 || new Set(requested).size !== requested.length) {
+      throw new ArgumentError("Select a target and at least one distinct source contact");
     }
 
+    // Complete authentication before fetching multiple cards.
+    await this.initialize();
+    const [target, ...sources] = await Promise.all(requested.map((name) => this.getContact(name, true)));
+    const resolved = sources.flatMap(({ resourceName }) => resourceName ? [resourceName] : []);
+    if (!target?.resourceName || new Set([target.resourceName, ...resolved]).size !== requested.length) {
+      throw new ArgumentError("The selected resources did not resolve to distinct contacts");
+    }
+    if (ifMatch !== undefined && target.etag !== ifMatch) {
+      throw new ArgumentError("Target version does not match --if-match; preview the merge again");
+    }
+
+    const { person, additions, updatePersonFields } = buildContactMerge(target, sources);
+    let mergedContact = target;
+    if (!dryRun && updatePersonFields) {
+      mergedContact = await this.writeContactUpdate(target.resourceName, person, updatePersonFields);
+    }
     return {
-      mergeOperations: mergeCount,
-      results: dryRun ? undefined : results,
+      dryRun,
+      target: target.resourceName,
+      sources: resolved,
+      etag: target.etag,
+      additions,
+      updatePersonFields,
+      ...(!dryRun ? { mergedContact } : {}),
     };
   }
 
@@ -1259,48 +1036,4 @@ export class ContactsService extends BaseService {
     return this.analyzer!.detectMarketingContacts(contacts);
   }
 
-  /**
-   * Deletes multiple marketing contacts.
-   *
-   * @param contacts - Array of contact objects with resourceName
-   * @returns Object with deletion counts and failed contacts
-   * @throws {InitializationError} If service not initialized
-   *
-   * @example
-   * ```typescript
-   * const marketing = await contacts.detectMarketingContacts();
-   * const result = await contacts.cleanupMarketingContacts(marketing.contacts);
-   * console.log(`Deleted ${result.deleted} marketing contacts`);
-   * ```
-   */
-  async cleanupMarketingContacts(
-    contacts: { resourceName: string }[]
-  ): Promise<{
-    deleted: number;
-    failed: number;
-    failedContacts: { resourceName: string; error: string }[];
-  }> {
-    let deleted = 0;
-    let failed = 0;
-    const failedContacts: { resourceName: string; error: string }[] = [];
-
-    for (const contact of contacts) {
-      try {
-        await this.deleteContact(contact.resourceName);
-        deleted++;
-      } catch (error) {
-        failed++;
-        failedContacts.push({
-          resourceName: contact.resourceName,
-          error: error instanceof Error ? error.message : "Unknown error",
-        });
-      }
-    }
-
-    return {
-      deleted,
-      failed,
-      failedContacts,
-    };
-  }
 }

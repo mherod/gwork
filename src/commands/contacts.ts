@@ -1,8 +1,9 @@
 import chalk from "chalk";
 import { parseContactUpdate } from "../services/contact-update.ts";
 import ora from "ora";
+import { parseArgs } from "node:util";
 import type { Person, ContactGroup } from "../types/google-apis.ts";
-import { ContactsService } from "../services/contacts-service.ts";
+import { CONTACTS_MAX_PAGE_SIZE, ContactsService, isSavedContact } from "../services/contacts-service.ts";
 import { ArgumentError } from "../services/errors.ts";
 import { logger } from "../utils/logger.ts";
 import { SEPARATOR } from "../utils/format.ts";
@@ -95,13 +96,13 @@ const contactsRegistry = new CommandRegistry<ContactsService>()
   .register("profile", (svc, args) => getProfile(svc, args))
   .register("stats", (svc, args) => getStats(svc, args))
   .register("duplicates", (svc, args) => findDuplicates(svc, args))
-  .register("merge", (svc, args) => {
-    if (args.length < 2) {
-      throw new ArgumentError("Error: At least two resource names are required", "gwork contacts merge <targetResourceName> <sourceResourceName...> --confirm");
+  .register("merge", (svc, args) => mergeContacts(svc, args))
+  .register("auto-merge", (svc, args) => {
+    if (args.includes("--confirm")) {
+      throw new ArgumentError("Automatic merging was removed. Review candidates and merge explicit contact IDs.");
     }
-    return mergeContacts(svc, args[0]!, args.slice(1, -1), args.slice(-1));
+    return findDuplicates(svc, args.filter((arg) => arg !== "--dry-run"));
   })
-  .register("auto-merge", (svc, args) => autoMergeContacts(svc, args))
   .register("find-missing-names", (svc, args) => findMissingNames(svc, args))
   .register("analyze-generic-names", (svc, args) => analyzeGenericNames(svc, args))
   .register("analyze-imported", (svc, args) => analyzeImportedContacts(svc, args))
@@ -132,38 +133,37 @@ export async function handleContactsCommand(
 async function listContacts(contactsService: ContactsService, args: string[]) {
   const spinner = ora("Fetching contacts...").start();
   try {
-    const options: {
-      max: number;
-      format: string;
-    } = {
-      max: 50,
-      format: "table",
-    };
-
-    for (let i = 0; i < args.length; i++) {
-      const arg = args[i];
-      if (!arg) continue;
-
-      if (arg === "-n" || arg === "--max") {
-        const value = args[++i]!;
-        if (value) options.max = parseInt(value, 10);
-      } else if (arg === "-f" || arg === "--format") {
-        const value = args[++i]!;
-        if (value) options.format = value;
-      }
+    const { values } = parseArgs({
+      args,
+      options: {
+        all: { type: "boolean" },
+        max: { type: "string", short: "n" },
+        scope: { type: "string", default: "connections" },
+        format: { type: "string", short: "f", default: "table" },
+      },
+    });
+    const json = contactJsonFormat(values.format);
+    if (values.scope !== "saved" && values.scope !== "connections") {
+      throw new ArgumentError("--scope must be saved or connections");
     }
-
-    const contacts = await contactsService.listContacts({ pageSize: options.max });
+    if (values.all && values.max !== undefined) {
+      throw new ArgumentError("Specify either --all or --max");
+    }
+    const maxResults = values.all ? undefined : (parseContactLimit(values.max) ?? 50);
+    const savedOnly = values.scope === "saved";
+    const contacts = savedOnly || maxResults === undefined || maxResults > CONTACTS_MAX_PAGE_SIZE
+      ? await contactsService.listAllContacts(undefined, { maxResults, savedOnly })
+      : await contactsService.listContacts({ pageSize: maxResults });
 
     spinner.succeed(`Found ${contacts.length} contact(s)`);
 
-    if (contacts.length === 0 && options.format !== "json") {
+    if (contacts.length === 0 && !json) {
       logger.info(chalk.yellow("No contacts found"));
-      process.exit(0);
+      return;
     }
 
-    if (options.format === "json") {
-      console.log(JSON.stringify(contacts, null, 2));
+    if (json) {
+      await writeContactJson(contacts);
     } else {
       printSectionHeader("\nContacts:");
       contacts.forEach((contact: Person, index: number) => {
@@ -180,7 +180,6 @@ async function listContacts(contactsService: ContactsService, args: string[]) {
       });
     }
 
-    process.exit(0);
   } catch (error: unknown) {
     spinner.fail("Failed to fetch contacts");
     throw error;
@@ -789,226 +788,165 @@ async function getProfile(contactsService: ContactsService, args: string[]) {
   }
 }
 
-async function getStats(contactsService: ContactsService, _args: string[]) {
+async function getStats(contactsService: ContactsService, args: string[]) {
+  const { values } = parseArgs({
+    args,
+    options: { format: { type: "string", short: "f", default: "table" } },
+  });
+  const json = contactJsonFormat(values.format);
   const spinner = ora("Fetching contact statistics...").start();
   try {
-    // Pages internally: a single listContacts call cannot exceed the People API
-    // page-size cap, so asking for one big page failed validation outright.
     const contacts = await contactsService.listAllContacts();
     const groups = await contactsService.getContactGroups();
-
-    spinner.succeed("Statistics fetched successfully");
-
+    const savedContacts = contacts.filter(isSavedContact).length;
+    const reachable = (contact: Person) => Boolean(
+      contact.emailAddresses?.some(({ value }) => value?.trim()) ||
+      contact.phoneNumbers?.some(({ value }) => value?.trim())
+    );
     const stats = {
       totalContacts: contacts.length,
+      savedContacts,
+      contactsOutsideMainList: contacts.length - savedContacts,
       totalGroups: groups.length,
-      contactsWithEmails: contacts.filter((c) => c.emailAddresses && c.emailAddresses.length > 0)
-        .length,
-      contactsWithPhones: contacts.filter((c) => c.phoneNumbers && c.phoneNumbers.length > 0)
-        .length,
-      contactsWithPhotos: contacts.filter((c) => c.photos && c.photos.length > 0).length,
+      contactsWithEmails: contacts.filter((c) => c.emailAddresses?.some(({ value }) => value?.trim())).length,
+      contactsWithPhones: contacts.filter((c) => c.phoneNumbers?.some(({ value }) => value?.trim())).length,
+      contactsWithPhotos: contacts.filter((c) => c.photos?.some((photo) => photo.url && photo.default !== true)).length,
+      contactsWithoutEmailOrPhone: contacts.filter((c) => !reachable(c)).length,
+      contactsWithDetailsButNoIdentity: contacts.filter((c) => reachable(c) &&
+        !c.names?.some(({ displayName, givenName, familyName }) => displayName?.trim() || givenName?.trim() || familyName?.trim()) &&
+        !c.nicknames?.some(({ value }) => value?.trim()) &&
+        !c.organizations?.some(({ name }) => name?.trim())).length,
     };
 
-    printSectionHeader("\nContact Statistics:");
-    logger.info(`${chalk.cyan("Total Contacts:")} ${stats.totalContacts}`);
-    logger.info(`${chalk.cyan("Total Groups:")} ${stats.totalGroups}`);
-    logger.info(`${chalk.cyan("Contacts with Email:")} ${stats.contactsWithEmails}`);
-    logger.info(`${chalk.cyan("Contacts with Phone:")} ${stats.contactsWithPhones}`);
-    logger.info(`${chalk.cyan("Contacts with Photo:")} ${stats.contactsWithPhotos}`);
-
-    process.exit(0);
+    spinner.succeed("Statistics fetched successfully");
+    if (json) {
+      await writeContactJson(stats);
+    } else {
+      printSectionHeader("\nContact Statistics:");
+      logger.info(`${chalk.cyan("Total Contacts:")} ${stats.totalContacts}`);
+      logger.info(`${chalk.cyan("Saved Contacts (My Contacts):")} ${stats.savedContacts}`);
+      logger.info(`${chalk.cyan("Outside My Contacts:")} ${stats.contactsOutsideMainList}`);
+      logger.info(`${chalk.cyan("Total Groups:")} ${stats.totalGroups}`);
+      logger.info(`${chalk.cyan("Contacts with Email:")} ${stats.contactsWithEmails}`);
+      logger.info(`${chalk.cyan("Contacts with Phone:")} ${stats.contactsWithPhones}`);
+      logger.info(`${chalk.cyan("Contacts with Non-default Photo:")} ${stats.contactsWithPhotos}`);
+      logger.info(`${chalk.cyan("Contacts without Email or Phone:")} ${stats.contactsWithoutEmailOrPhone}`);
+      logger.info(`${chalk.cyan("Contacts with Email or Phone but No Name, Nickname or Organization:")} ${stats.contactsWithDetailsButNoIdentity}`);
+    }
   } catch (error: unknown) {
     spinner.fail("Failed to fetch statistics");
     throw error;
   }
 }
 
-async function mergeContacts(contactsService: ContactsService, targetResourceName: string, sourceResourceNames: string[], confirmArgs: string[]) {
-  const confirm = confirmArgs.includes("--confirm") || confirmArgs[0] === "--confirm";
-
-  if (!confirm) {
-    throw new ArgumentError("Please use --confirm flag to confirm this operation", "gwork contacts merge <targetResourceName> <sourceResourceName...> --confirm");
+async function mergeContacts(contactsService: ContactsService, args: string[]) {
+  const { values, positionals: [target, ...sources] } = parseArgs({
+    args,
+    allowPositionals: true,
+    options: {
+      confirm: { type: "boolean" },
+      "dry-run": { type: "boolean" },
+      "if-match": { type: "string" },
+      format: { type: "string", short: "f", default: "table" },
+    },
+  });
+  const json = contactJsonFormat(values.format);
+  if (!target || sources.length === 0) {
+    throw new ArgumentError("Select a target and at least one source contact");
   }
+  if (values.confirm && values["dry-run"]) {
+    throw new ArgumentError("Use either --dry-run or --confirm");
+  }
+  if (values["if-match"] === "") throw new ArgumentError("Supply a version for --if-match");
 
-  const spinner = ora("Merging contacts...").start();
+  const dryRun = !values.confirm;
+  const spinner = ora(dryRun ? "Previewing contact merge..." : "Copying contact details...").start();
   try {
-    const result = await contactsService.mergeContacts(
-      sourceResourceNames,
-      targetResourceName,
-      { deleteAfterMerge: true }
-    );
-
-    spinner.succeed("Contacts merged successfully");
-
-    printSectionHeader("\nMerge Results:");
-    const mergedName = result.mergedContact.names?.[0]?.displayName || "No name";
-    logger.info(`${chalk.cyan("Target Contact:")} ${mergedName}`);
-    logger.info(`${chalk.cyan("Resource Name:")} ${result.mergedContact.resourceName}`);
-    logger.info(`${chalk.cyan("Source Contacts:")} ${result.sourceContacts.length}`);
-
-    if (result.deletedContacts.length > 0) {
-      logger.info(`${chalk.cyan("Deleted Contacts:")} ${result.deletedContacts.length}`);
+    const result = await contactsService.mergeContacts(sources, target, { dryRun, ifMatch: values["if-match"] });
+    const changed = Object.keys(result.additions).length > 0;
+    spinner.succeed(!changed ? "The target already contains these details" : dryRun ? "Merge preview ready" : "Contact details copied");
+    if (json) {
+      await writeContactJson(result);
+    } else {
+      logger.info(`Target: ${result.target}`);
+      logger.info(`Sources kept: ${result.sources.join(", ")}`);
+      if (result.etag) logger.info(`ETag: ${result.etag}`);
+      for (const [field, entries] of Object.entries(result.additions)) {
+        logger.info(`${field}: ${entries.length} item(s) ${dryRun ? "to add" : "added"}`);
+      }
     }
-
-    logger.info(chalk.bold("\nMerged Contact Details:"));
-    logger.info(`${chalk.cyan("Emails:")} ${result.mergedContact.emailAddresses?.length || 0}`);
-    logger.info(`${chalk.cyan("Phones:")} ${result.mergedContact.phoneNumbers?.length || 0}`);
-    logger.info(`${chalk.cyan("Addresses:")} ${result.mergedContact.addresses?.length || 0}`);
-
-    process.exit(0);
   } catch (error: unknown) {
     spinner.fail("Failed to merge contacts");
     throw error;
   }
 }
 
-async function autoMergeContacts(contactsService: ContactsService, args: string[]) {
-  const dryRun = !args.includes("--confirm");
-  const confirm = args.includes("--confirm");
-
-  if (!confirm && !dryRun) {
-    throw new ArgumentError("Please use --confirm flag to confirm this operation", "gwork contacts auto-merge [--confirm]");
+function parseContactLimit(value: string | undefined): number | undefined {
+  if (value === undefined) return undefined;
+  const limit = Number(value);
+  if (!/^\d+$/.test(value) || !Number.isSafeInteger(limit) || limit < 1) {
+    throw new ArgumentError("Maximum contacts must be a positive integer");
   }
+  return limit;
+}
 
-  const spinner = ora("Analyzing contacts for auto-merge...").start();
-  try {
-    const options: {
-      criteria: string[];
-      threshold: number;
-      maxResults: number;
-    } = {
-      criteria: ["email"],
-      threshold: 95,
-      maxResults: 1000,
-    };
+function contactJsonFormat(format: string): boolean {
+  if (format !== "table" && format !== "json") throw new ArgumentError("--format must be table or json");
+  return format === "json";
+}
 
-    for (let i = 0; i < args.length; i++) {
-      const arg = args[i];
-      if (!arg) continue;
-
-      if (arg === "--criteria" || arg === "-c") {
-        const value = args[++i]!;
-        if (value) options.criteria = value.split(",").map((c) => c.trim());
-      } else if (arg === "--threshold" || arg === "-t") {
-        const value = args[++i]!;
-        if (value) options.threshold = parseInt(value, 10);
-      } else if (arg === "--max-results" || arg === "-n") {
-        const value = args[++i]!;
-        if (value) options.maxResults = parseInt(value, 10);
-      }
-    }
-
-    const result = await contactsService.autoMergeDuplicates({
-      criteria: options.criteria,
-      threshold: options.threshold,
-      maxResults: options.maxResults,
-      dryRun: dryRun,
+function writeContactJson(value: unknown): Promise<void> {
+  // A piped address book can exceed the stdout buffer. Wait for the write
+  // callback so the command cannot finish while part of the JSON is queued.
+  return new Promise((resolve, reject) => {
+    process.stdout.write(JSON.stringify(value, null, 2) + "\n", (error) => {
+      if (error) reject(error);
+      else resolve();
     });
-
-    if (dryRun) {
-      spinner.succeed(
-        `Found ${result.mergeOperations} merge operations in duplicates`
-      );
-
-      printSectionHeader("\nAuto-Merge Preview:");
-      logger.info(`${chalk.cyan("Merge Operations:")} ${result.mergeOperations}`);
-
-      if (result.mergeOperations === 0) {
-        logger.info(chalk.green("No duplicates to merge!"));
-      } else {
-        logger.info(
-          chalk.yellow(
-            `\nRe-run with --confirm to execute these ${result.mergeOperations} merge operation(s)`
-          )
-        );
-      }
-    } else {
-      spinner.succeed(`Executed ${result.mergeOperations} merge operations`);
-
-      printSectionHeader("\nAuto-Merge Results:");
-      logger.info(`${chalk.cyan("Merge Operations:")} ${result.mergeOperations}`);
-
-      if (result.results) {
-        const successful = result.results.filter((r) => r.success).length;
-        const failed = result.results.filter((r) => !r.success).length;
-
-        logger.info(`${chalk.cyan("Successful:")} ${chalk.green(successful)}`);
-        if (failed > 0) {
-          logger.info(`${chalk.cyan("Failed:")} ${chalk.red(failed)}`);
-
-          logger.info(chalk.bold("\nFailed Operations:"));
-          result.results
-            .filter((r) => !r.success)
-            .forEach((r, index) => {
-              logger.info(`${index + 1}. ${r.target}: ${r.error || "Unknown error"}`);
-            });
-        }
-      }
-    }
-
-    process.exit(0);
-  } catch (error: unknown) {
-    spinner.fail("Failed to auto-merge contacts");
-    throw error;
-  }
+  });
 }
 
 async function findDuplicates(contactsService: ContactsService, args: string[]) {
   const spinner = ora("Searching for duplicate contacts...").start();
   try {
-    const options: {
-      criteria: string[];
-      threshold: number;
-      maxResults: number;
-      format: string;
-      showDetails: boolean;
-    } = {
-      criteria: ["email", "phone", "name"],
-      threshold: 80,
-      maxResults: 1000,
-      format: "table",
-      showDetails: false,
-    };
-
-    for (let i = 0; i < args.length; i++) {
-      const arg = args[i];
-      if (!arg) continue;
-
-      if (arg === "--criteria" || arg === "-c") {
-        const value = args[++i]!;
-        if (value) options.criteria = value.split(",").map((c) => c.trim());
-      } else if (arg === "--threshold" || arg === "-t") {
-        const value = args[++i]!;
-        if (value) options.threshold = parseInt(value, 10);
-      } else if (arg === "--max-results" || arg === "-n") {
-        const value = args[++i]!;
-        if (value) options.maxResults = parseInt(value, 10);
-      } else if (arg === "-f" || arg === "--format") {
-        const value = args[++i]!;
-        if (value) options.format = value;
-      } else if (arg === "--show-details") {
-        options.showDetails = true;
-      }
+    const { values } = parseArgs({
+      args,
+      options: {
+        criteria: { type: "string", short: "c" },
+        threshold: { type: "string", short: "t" },
+        "max-results": { type: "string", short: "n" },
+        "show-details": { type: "boolean" },
+        format: { type: "string", short: "f", default: "table" },
+      },
+    });
+    const json = contactJsonFormat(values.format);
+    if (values.threshold !== undefined && !/^\d+(?:\.\d+)?$/.test(values.threshold)) {
+      throw new ArgumentError("--threshold must be a number between 0 and 100");
     }
 
     const result = await contactsService.findDuplicates({
-      criteria: options.criteria,
-      threshold: options.threshold,
-      maxResults: options.maxResults,
+      criteria: values.criteria?.split(",").map((criterion) => criterion.trim()),
+      threshold: values.threshold === undefined ? undefined : Number(values.threshold),
+      maxResults: parseContactLimit(values["max-results"]),
     });
 
     spinner.succeed(
-      `Found ${result.totalDuplicates} duplicate group(s) in ${result.totalContacts} contact(s)`
+      `Found ${result.totalDuplicates} matching group(s) in ${result.totalContacts} contact(s)`
     );
 
-    if (result.totalDuplicates === 0 && options.format !== "json") {
-      logger.info(chalk.green("\n🎉 No duplicates found! Your contacts are clean."));
-      process.exit(0);
+    if (result.totalDuplicates === 0 && !json) {
+      logger.info("No matches found with the selected criteria.");
+      return;
     }
 
-    if (options.format === "json") {
-      console.log(JSON.stringify(result, null, 2));
-    } else if (options.showDetails) {
+    const assessmentLabels = {
+      "identifier-and-name": "Shared identifier + similar names",
+      "identifier-only": "Shared identifier",
+      "name-only": "Similar names",
+    };
+    if (json) {
+      await writeContactJson(result);
+    } else if (values["show-details"]) {
       // Detailed format
       printSectionHeader("\nDuplicate Analysis:");
       logger.info(`${chalk.cyan("Total Contacts Analyzed:")} ${result.totalContacts}`);
@@ -1018,12 +956,12 @@ async function findDuplicates(contactsService: ContactsService, args: string[]) 
       result.duplicates.forEach((group, index) => {
         logger.info(
           chalk.bold(
-            `\n${index + 1}. ${group.type.toUpperCase()} Duplicate Group`
+            `\n${index + 1}. ${group.type.toUpperCase()} Match`
           )
         );
         logger.info(`${chalk.cyan("Match Value:")} ${group.value}`);
         logger.info(
-          `${chalk.cyan("Confidence:")} ${group.confidence}%`
+          `${chalk.cyan("Evidence:")} ${assessmentLabels[group.assessment]}`
         );
         logger.info(`${chalk.cyan("Contacts:")} ${group.contacts.length}`);
         logger.info("─".repeat(60));
@@ -1051,17 +989,17 @@ async function findDuplicates(contactsService: ContactsService, args: string[]) 
       });
     } else {
       // Table format
-      logger.info(chalk.bold("\nDuplicate Groups:"));
+      logger.info(chalk.bold("\nGroups to Review:"));
       logger.info("─".repeat(100));
       logger.info(
-        `${chalk.cyan("Type".padEnd(8))} ${chalk.cyan("Match Value".padEnd(25))} ${chalk.cyan("Confidence".padEnd(10))} ${chalk.cyan("Count".padEnd(8))} ${chalk.cyan("Contacts")}`
+        `${chalk.cyan("Type".padEnd(8))} ${chalk.cyan("Match Value".padEnd(25))} ${chalk.cyan("Evidence".padEnd(34))} ${chalk.cyan("Count".padEnd(8))} ${chalk.cyan("Contacts")}`
       );
       logger.info("─".repeat(100));
 
       result.duplicates.forEach((group) => {
         const type = group.type.padEnd(8);
         const value = group.value.substring(0, 24).padEnd(25);
-        const confidence = `${group.confidence}%`.padEnd(10);
+        const evidence = assessmentLabels[group.assessment].padEnd(34);
         const count = group.contacts.length.toString().padEnd(8);
         const names = group.contacts
           .map((c) => c.names?.[0]?.displayName || "No name")
@@ -1069,7 +1007,7 @@ async function findDuplicates(contactsService: ContactsService, args: string[]) 
           .substring(0, 40);
 
         logger.info(
-          `${chalk.yellow(type)} ${chalk.white(value)} ${chalk.green(confidence)} ${chalk.blue(count)} ${chalk.gray(names)}`
+          `${chalk.yellow(type)} ${chalk.white(value)} ${chalk.green(evidence)} ${chalk.blue(count)} ${chalk.gray(names)}`
         );
       });
 
@@ -1078,7 +1016,6 @@ async function findDuplicates(contactsService: ContactsService, args: string[]) 
       );
     }
 
-    process.exit(0);
   } catch (error: unknown) {
     spinner.fail("Failed to search for duplicates");
     throw error;
@@ -1309,18 +1246,17 @@ async function analyzeImportedContacts(contactsService: ContactsService, args: s
 }
 
 async function detectMarketing(contactsService: ContactsService, args: string[]) {
+  if (args.some((arg) => ["--cleanup", "--delete", "--confirm"].includes(arg))) {
+    throw new ArgumentError("Marketing detection is review-only. Delete reviewed contact IDs with the delete command.");
+  }
   const spinner = ora("Detecting marketing contacts...").start();
   try {
     const options: {
       maxResults: number;
       format: string;
-      cleanup: boolean;
-      confirm: boolean;
     } = {
       maxResults: 200,
       format: "table",
-      cleanup: false,
-      confirm: false,
     };
 
     for (let i = 0; i < args.length; i++) {
@@ -1333,10 +1269,6 @@ async function detectMarketing(contactsService: ContactsService, args: string[])
       } else if (arg === "-f" || arg === "--format") {
         const value = args[++i]!;
         if (value) options.format = value;
-      } else if (arg === "--cleanup") {
-        options.cleanup = true;
-      } else if (arg === "--confirm") {
-        options.confirm = true;
       }
     }
 
@@ -1376,50 +1308,6 @@ async function detectMarketing(contactsService: ContactsService, args: string[])
         );
       });
 
-      if (options.cleanup) {
-        if (!options.confirm) {
-          throw new ArgumentError("--confirm flag required for cleanup (this is destructive!)", "gwork contacts detect-marketing --cleanup --confirm");
-        }
-
-        // Perform cleanup
-        const cleanupSpinner = ora(
-          `Deleting ${result.marketingContacts} contact(s)...`
-        ).start();
-        try {
-          const cleanupResult = await contactsService.cleanupMarketingContacts(
-            result.contacts.map((c) => ({ resourceName: c.resourceName }))
-          );
-
-          cleanupSpinner.succeed("Cleanup completed");
-
-          printSectionHeader("\nCleanup Results:");
-          logger.info(
-            `${chalk.green("Deleted:")} ${cleanupResult.deleted}/${result.marketingContacts}`
-          );
-
-          if (cleanupResult.failed > 0) {
-            logger.info(`${chalk.red("Failed:")} ${cleanupResult.failed}`);
-
-            if (cleanupResult.failedContacts.length > 0) {
-              logger.info(chalk.bold("\nFailed Deletions:"));
-              cleanupResult.failedContacts.forEach((contact, index) => {
-                logger.info(
-                  `${index + 1}. ${contact.resourceName}: ${contact.error}`
-                );
-              });
-            }
-          }
-        } catch (cleanupError: unknown) {
-          cleanupSpinner.fail("Cleanup failed");
-          throw cleanupError;
-        }
-      } else {
-        logger.info(
-          chalk.yellow(
-            "\n💡 Use --cleanup --confirm to delete these marketing contacts"
-          )
-        );
-      }
     }
 
     process.exit(0);
