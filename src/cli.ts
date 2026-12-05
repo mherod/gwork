@@ -197,8 +197,8 @@ Advanced:
   profile                                     Get your profile information
   stats [--format json]                       Show connection and My Contacts counts
   duplicates [options]                        Scan all connections for shared contact details
-  merge <target> <source...> [--dry-run | --confirm]
-                                              Preview or copy details into the target; keep sources
+  merge <target> <source...> [--dry-run | --confirm] [--keep-photo <contact-id>]
+                                              Preview or copy details into the target and keep sources
   find-missing-names                          Find contacts with missing names
   analyze-generic-names                       Find contacts with generic names
   analyze-imported                            Analyze imported contacts
@@ -225,6 +225,8 @@ Examples:
   gwork contacts stats
   gwork contacts duplicates --criteria email,phone,name --show-details
   gwork contacts merge people/123 people/456 --dry-run --format json
+  gwork contacts merge people/123 people/456 --confirm --keep-photo people/456
+  Different saved photos require --keep-photo with the ID of the card whose photo you want.
 `);
 }
 

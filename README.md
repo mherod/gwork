@@ -442,6 +442,7 @@ gwork contacts duplicates --show-details     # Review shared emails and phones
 gwork contacts duplicates --criteria email,phone,name --threshold 85
 gwork contacts merge <target> <source> --dry-run --format json
 gwork contacts merge <target> <source> --confirm --if-match '<target-etag>'
+gwork contacts merge <target> <source> --confirm --if-match '<target-etag>' --keep-photo <contact-id>
 ```
 
 Duplicate scans read every page by default and check all saved email and phone
@@ -455,6 +456,18 @@ postal addresses to the target and keeps every source card. Source labels and
 other source fields stay on those cards. Use the target ETag from the preview
 to reject a changed target at confirmation time. The legacy `auto-merge`
 command now lists candidates for review.
+
+When the preview finds different saved custom photos, it lists the cards with
+those photos and requires `--keep-photo <contact-id>` before a confirmed merge
+can write. Use the target's ID to keep its photo, or a source's ID to copy that
+source's photo to the target. Both full resource names and short IDs work. With
+no conflict, gwork retains the target's current photo or default avatar unless
+you choose a source photo. Source cards retain their own photos.
+
+gwork compares saved photo references from Google. Images that look alike can
+have different references. Google applies contact details and photos in separate
+requests. If a photo copy fails, preview the merge again to check which details
+were already applied before retrying.
 
 **Advanced Operations - Data Quality:**
 ```bash

@@ -1,8 +1,8 @@
-import { describe, expect, it, mock } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from "bun:test";
 import { ContactsService } from "../../../src/services/contacts-service.ts";
 import type { Person, PersonResponse } from "../../../src/types/google-apis.ts";
 
-const personFields = "names,emailAddresses,phoneNumbers,addresses,metadata";
+const personFields = "names,emailAddresses,phoneNumbers,addresses,metadata,photos";
 
 function mockService(people: object) {
   return Object.assign(Object.create(ContactsService.prototype) as ContactsService, {
@@ -65,6 +65,11 @@ interface UpdateRequest {
   requestBody: Person;
 }
 
+interface UpdatePhotoRequest {
+  resourceName: string;
+  requestBody: { photoBytes: string; personFields: string; sources: string[] };
+}
+
 const target: Person = {
   resourceName: "people/target",
   etag: "person-version",
@@ -90,10 +95,21 @@ function mockMerge(people: Record<string, Person> = { "people/target": target, "
   const get = mock(({ resourceName }: { resourceName: string }) => Promise.resolve({ data: people[resourceName] }));
   const updateContact = mock(({ resourceName }: UpdateRequest) =>
     Promise.resolve({ data: { resourceName, etag: "updated-version" } }));
+  const updateContactPhoto = mock(({ resourceName }: UpdatePhotoRequest) => Promise.resolve({
+    data: {
+      person: {
+        ...people[resourceName],
+        resourceName,
+        etag: "updated-photo-version",
+        photos: [{ url: "https://lh3.googleusercontent.com/contacts/updated-photo", default: false,
+          metadata: { source: { type: "CONTACT" } } }],
+      },
+    },
+  }));
   const deleteContact = mock(() => Promise.resolve());
   const batchDeleteContacts = mock(() => Promise.resolve());
-  const service = Object.assign(mockService({ get, updateContact }), { deleteContact, batchDeleteContacts });
-  return { service, get, updateContact, deleteContact, batchDeleteContacts };
+  const service = Object.assign(mockService({ get, updateContact, updateContactPhoto }), { deleteContact, batchDeleteContacts });
+  return { service, get, updateContact, updateContactPhoto, deleteContact, batchDeleteContacts };
 }
 
 describe("contacts merge", () => {
@@ -214,5 +230,229 @@ describe("contacts merge", () => {
     expect(updateContact).toHaveBeenCalledTimes(1);
     expect(deleteContact).not.toHaveBeenCalled();
     expect(batchDeleteContacts).not.toHaveBeenCalled();
+  });
+});
+
+describe("contact merge photo choices", () => {
+  const targetUrl = "https://lh3.googleusercontent.com/contacts/target-photo=s100";
+  const sourceUrl = "https://lh3.googleusercontent.com/contacts/source-photo=s100";
+  const sourceImage = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jH3cAAAAASUVORK5CYII=";
+  const targetPhoto = { url: targetUrl, default: false, metadata: { source: { type: "CONTACT" } } };
+  const sourcePhoto = { url: sourceUrl, default: false, metadata: { source: { type: "CONTACT" } } };
+  const targetWithPhoto = { ...target, names: [{ displayName: "Taylor" }], photos: [targetPhoto] };
+  const sourceWithPhoto = { ...source, etag: "source-person-version", names: [{ displayName: "Alex" }],
+    metadata: { sources: [{ type: "CONTACT", id: "source", etag: "source-contact-version" }] }, photos: [sourcePhoto] };
+  const sourceWithSameDetails = { ...sourceWithPhoto, emailAddresses: target.emailAddresses,
+    phoneNumbers: target.phoneNumbers, addresses: target.addresses };
+  let fetchPhoto: ReturnType<typeof spyOn>;
+
+  beforeEach(() => {
+    fetchPhoto = spyOn(globalThis, "fetch").mockImplementation(() => Promise.resolve(new Response(
+      Uint8Array.from(Buffer.from(sourceImage, "base64")),
+      { headers: { "content-type": "image/png" } },
+    )));
+  });
+
+  afterEach(() => {
+    fetchPhoto.mockRestore();
+  });
+
+  it("shows conflicting custom photos and their card identities without downloading or writing", async () => {
+    const { service, updateContact, updateContactPhoto } = mockMerge({
+      "people/target": targetWithPhoto,
+      "people/source": sourceWithPhoto,
+    });
+
+    const result = await service.mergeContacts(["source"], "target");
+
+    expect(result.photo).toMatchObject({
+      conflict: true,
+      requiresChoice: true,
+      action: "choose",
+      candidates: [
+        { resourceName: "people/target", displayName: "Taylor", role: "target" },
+        { resourceName: "people/source", displayName: "Alex", role: "source" },
+      ],
+    });
+    expect(fetchPhoto).not.toHaveBeenCalled();
+    expect(updateContact).not.toHaveBeenCalled();
+    expect(updateContactPhoto).not.toHaveBeenCalled();
+  });
+
+  it("rejects a confirmed conflict without a choice and rejects a choice outside the selected cards", async () => {
+    const { service, updateContact, updateContactPhoto } = mockMerge({
+      "people/target": targetWithPhoto,
+      "people/source": sourceWithPhoto,
+    });
+
+    const missingChoice = await service.mergeContacts(["source"], "target", { dryRun: false })
+      .catch((error: unknown) => error);
+    const invalidChoice = await service.mergeContacts(["source"], "target", {
+      dryRun: false, keepPhoto: "people/other",
+    }).catch((error: unknown) => error);
+
+    expect(String(missingChoice)).toContain("--keep-photo");
+    expect(String(invalidChoice)).toContain("--keep-photo");
+
+    expect(fetchPhoto).not.toHaveBeenCalled();
+    expect(updateContact).not.toHaveBeenCalled();
+    expect(updateContactPhoto).not.toHaveBeenCalled();
+  });
+
+  it("keeps the target photo when explicitly chosen and patches only contact details", async () => {
+    const { service, updateContact, updateContactPhoto, deleteContact, batchDeleteContacts } = mockMerge({
+      "people/target": targetWithPhoto,
+      "people/source": sourceWithPhoto,
+    });
+
+    const result = await service.mergeContacts(["source"], "target", { dryRun: false, keepPhoto: "target" });
+
+    expect(result.photo).toMatchObject({
+      conflict: true, requiresChoice: false, selectedResourceName: "people/target", action: "keep",
+    });
+    expect(updateContact).toHaveBeenCalledTimes(1);
+    expect(updateContact.mock.calls[0]?.[0].requestBody).not.toHaveProperty("photos");
+    expect(updateContactPhoto).not.toHaveBeenCalled();
+    expect(fetchPhoto).not.toHaveBeenCalled();
+    expect(deleteContact).not.toHaveBeenCalled();
+    expect(batchDeleteContacts).not.toHaveBeenCalled();
+  });
+
+  it("copies the chosen source photo into the target even when there are no details to add", async () => {
+    const { service, updateContact, updateContactPhoto, deleteContact, batchDeleteContacts } = mockMerge({
+      "people/target": targetWithPhoto,
+      "people/source": sourceWithSameDetails,
+    });
+
+    const result = await service.mergeContacts(["source"], "target", { dryRun: false, keepPhoto: "people/source" });
+
+    expect(result.photo).toMatchObject({
+      conflict: true, requiresChoice: false, selectedResourceName: "people/source", action: "copy",
+    });
+    expect(result.updatePersonFields).toBe("");
+    expect(result.mergedContact?.photos?.[0]?.url).toContain("updated-photo");
+    expect(fetchPhoto).toHaveBeenCalledTimes(1);
+    const [requestedUrl, options] = fetchPhoto.mock.calls[0]!;
+    expect(String(requestedUrl)).toStartWith("https://lh3.googleusercontent.com/contacts/source-photo");
+    expect(options).toMatchObject({ redirect: "error" });
+    expect(updateContact).not.toHaveBeenCalled();
+    expect(updateContactPhoto).toHaveBeenCalledWith({
+      resourceName: "people/target",
+      requestBody: { photoBytes: sourceImage, personFields, sources: ["READ_SOURCE_TYPE_CONTACT"] },
+    });
+    expect(deleteContact).not.toHaveBeenCalled();
+    expect(batchDeleteContacts).not.toHaveBeenCalled();
+  });
+
+  it("downloads the photo before writing and sends target updates sequentially", async () => {
+    const cards: Record<string, Person> = { "people/target": targetWithPhoto, "people/source": sourceWithPhoto };
+    const { service, updateContact, updateContactPhoto } = mockMerge(cards);
+    const order: string[] = [];
+    fetchPhoto.mockImplementationOnce(() => {
+      order.push("download");
+      return Promise.resolve(new Response(Uint8Array.from(Buffer.from(sourceImage, "base64")), {
+        headers: { "content-type": "image/png" },
+      }));
+    });
+    updateContact.mockImplementationOnce(({ resourceName, requestBody }) => {
+      order.push("details");
+      const updated = { ...cards[resourceName], ...requestBody, resourceName, etag: "updated-details-version" };
+      cards[resourceName] = updated;
+      return Promise.resolve({ data: updated });
+    });
+    updateContactPhoto.mockImplementationOnce(({ resourceName }) => {
+      order.push("photo");
+      const photo = { ...sourcePhoto, url: "https://lh3.googleusercontent.com/contacts/copied-photo" };
+      return Promise.resolve({ data: { person: { ...cards[resourceName], resourceName,
+        etag: "updated-photo-version", photos: [photo] } } });
+    });
+
+    await service.mergeContacts(["source"], "target", { dryRun: false, keepPhoto: "source" });
+
+    expect(order).toEqual(["download", "details", "photo"]);
+    expect(updateContact.mock.calls[0]?.[0].resourceName).toBe("people/target");
+    expect(updateContactPhoto.mock.calls[0]?.[0].resourceName).toBe("people/target");
+    expect(cards["people/source"]).toBe(sourceWithPhoto);
+  });
+
+  for (const card of ["target", "source"] as const) {
+    it(`stops before copying when the ${card} photo changes during the download`, async () => {
+      const resourceName = `people/${card}`;
+      const cards: Record<string, Person> = { "people/target": targetWithPhoto, "people/source": sourceWithSameDetails };
+      const { service, updateContact, updateContactPhoto } = mockMerge(cards);
+      fetchPhoto.mockImplementationOnce(() => {
+        cards[resourceName] = { ...cards[resourceName], photos: [{
+          ...sourcePhoto, url: "https://lh3.googleusercontent.com/contacts/newer-photo",
+        }] };
+        return Promise.resolve(new Response(Uint8Array.from(Buffer.from(sourceImage, "base64")), {
+          headers: { "content-type": "image/png" },
+        }));
+      });
+
+      const failure = await service.mergeContacts(["source"], "target", {
+        dryRun: false, keepPhoto: "source",
+      }).catch((error: unknown) => error);
+
+      expect(String(failure)).toContain("changed during the merge");
+      expect(updateContact).not.toHaveBeenCalled();
+      expect(updateContactPhoto).not.toHaveBeenCalled();
+    });
+  }
+
+  it("ignores default and profile images and recognises equivalent saved photo renditions", async () => {
+    const { service, updateContact, updateContactPhoto } = mockMerge({
+      "people/target": targetWithPhoto,
+      "people/source": {
+        ...sourceWithPhoto,
+        photos: [
+          { ...sourcePhoto, default: true },
+          { ...sourcePhoto, metadata: { source: { type: "PROFILE" } } },
+          { ...targetPhoto, url: "https://lh3.googleusercontent.com/contacts/target-photo=s720" },
+        ],
+      },
+    });
+
+    const result = await service.mergeContacts(["source"], "target");
+
+    expect(result.photo).toMatchObject({ conflict: false, requiresChoice: false, action: "keep" });
+    expect(result.photo.candidates.map((candidate) => candidate.resourceName)).toEqual(["people/target", "people/source"]);
+    expect(fetchPhoto).not.toHaveBeenCalled();
+    expect(updateContact).not.toHaveBeenCalled();
+    expect(updateContactPhoto).not.toHaveBeenCalled();
+  });
+
+  it("rejects a selected photo from an unfamiliar host before any writes", async () => {
+    const { service, updateContact, updateContactPhoto } = mockMerge({
+      "people/target": targetWithPhoto,
+      "people/source": { ...sourceWithPhoto, photos: [{ ...sourcePhoto, url: "https://example.com/contacts/source-photo" }] },
+    });
+
+    const error = await service.mergeContacts(["source"], "target", {
+      dryRun: false, keepPhoto: "source",
+    }).catch((error: unknown) => error);
+
+    expect(error).toBeInstanceOf(Error);
+    expect(fetchPhoto).not.toHaveBeenCalled();
+    expect(updateContact).not.toHaveBeenCalled();
+    expect(updateContactPhoto).not.toHaveBeenCalled();
+  });
+
+  it("rejects an oversized source photo before writing even when details could be copied", async () => {
+    const { service, updateContact, updateContactPhoto } = mockMerge({
+      "people/target": targetWithPhoto,
+      "people/source": sourceWithPhoto,
+    });
+    fetchPhoto.mockResolvedValueOnce(new Response(new Uint8Array([1]), {
+      headers: { "content-type": "image/png", "content-length": "1000000000" },
+    }));
+
+    const error = await service.mergeContacts(["source"], "target", {
+      dryRun: false, keepPhoto: "source",
+    }).catch((error: unknown) => error);
+
+    expect(error).toBeInstanceOf(Error);
+    expect(fetchPhoto).toHaveBeenCalledTimes(1);
+    expect(updateContact).not.toHaveBeenCalled();
+    expect(updateContactPhoto).not.toHaveBeenCalled();
   });
 });

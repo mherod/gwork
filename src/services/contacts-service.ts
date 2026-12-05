@@ -15,6 +15,7 @@ import {
 } from "./validators.ts";
 import { ContactMatcher } from "./contact-matcher.ts";
 import { buildContactMerge } from "./contact-merge.ts";
+import { downloadContactMergePhoto, planContactMergePhoto, savedContactPhoto } from "./contact-merge-photo.ts";
 import { ContactAnalyzer } from "./contact-analyzer.ts";
 import { ContactGroupManager } from "./contact-group-manager.ts";
 import type {
@@ -28,7 +29,7 @@ import type {
 import type { people_v1 } from "googleapis";
 import { buildContactUpdate } from "./contact-update.ts";
 import type { ContactFieldChange } from "./contact-update.ts";
-import { ArgumentError } from "./errors.ts";
+import { ArgumentError, ServiceError } from "./errors.ts";
 
 export interface ContactsServiceDeps {
   matcher?: ContactMatcher;
@@ -838,18 +839,20 @@ export class ContactsService extends BaseService {
   }
 
   /**
-   * Copy selected fields into the target card. Source cards and fields outside
-   * the update mask stay intact, including when a target update fails.
+   * Copy selected fields and, if requested, a saved photo into the target card.
+   * Each source card is kept so its details and photo can still be reviewed.
    */
   async mergeContacts(
     sourceResourceNames: string[],
     targetResourceName: string,
-    { dryRun = true, ifMatch }: { dryRun?: boolean; ifMatch?: string } = {}
+    { dryRun = true, ifMatch, keepPhoto }: { dryRun?: boolean; ifMatch?: string; keepPhoto?: string } = {}
   ) {
-    const requested = [targetResourceName, ...sourceResourceNames].map((name) => {
+    const resourceName = (name: string) => {
       if (!/^(?:people\/)?[\w-]+$/.test(name)) throw new ArgumentError("Invalid contact resource name");
       return this.parseResourceName(name);
-    });
+    };
+    const requested = [targetResourceName, ...sourceResourceNames].map(resourceName);
+    const chosenPhotoResource = keepPhoto === undefined ? undefined : resourceName(keepPhoto);
     if (requested.length < 2 || new Set(requested).size !== requested.length) {
       throw new ArgumentError("Select a target and at least one distinct source contact");
     }
@@ -865,10 +868,51 @@ export class ContactsService extends BaseService {
       throw new ArgumentError("Target version does not match --if-match; preview the merge again");
     }
 
+    const { preview: photo, copyFrom, targetIdentity } = planContactMergePhoto(target, sources, chosenPhotoResource);
+    if (!dryRun && photo.requiresChoice) {
+      throw new ArgumentError("These cards have different saved photos. Preview the merge and choose one with --keep-photo <contact-id>");
+    }
     const { person, additions, updatePersonFields } = buildContactMerge(target, sources);
+    const photoBytes = !dryRun && copyFrom ? await downloadContactMergePhoto(copyFrom.reference) : undefined;
     let mergedContact = target;
     if (!dryRun && updatePersonFields) {
       mergedContact = await this.writeContactUpdate(target.resourceName, person, updatePersonFields);
+    }
+    if (copyFrom && photoBytes) {
+      try {
+        // The photo endpoint has no ETag precondition. Read both cards again
+        // after any detail write so we can catch a changed photo before copying.
+        const [currentTarget, currentSource] = await Promise.all([
+          this.getContact(target.resourceName, true),
+          this.getContact(copyFrom.resourceName, true),
+        ]);
+        const expectedVersion = mergedContact.metadata?.sources?.find(({ type }) => type === "CONTACT")?.etag;
+        const currentVersion = currentTarget.metadata?.sources?.find(({ type }) => type === "CONTACT")?.etag;
+        if (currentTarget.resourceName !== target.resourceName || currentSource.resourceName !== copyFrom.resourceName ||
+            (expectedVersion && currentVersion !== expectedVersion) ||
+            savedContactPhoto(currentTarget)?.identity !== targetIdentity ||
+            savedContactPhoto(currentSource)?.identity !== copyFrom.identity) {
+          throw new ArgumentError("A selected contact changed during the merge");
+        }
+        const result = await this.people!.people.updateContactPhoto({
+          resourceName: target.resourceName,
+          requestBody: {
+            photoBytes,
+            personFields: this.DEFAULT_PERSON_FIELDS,
+            sources: ["READ_SOURCE_TYPE_CONTACT"],
+          },
+        });
+        const updated = result.data.person;
+        if (updated?.resourceName !== target.resourceName || !savedContactPhoto(updated)) {
+          throw new ArgumentError("Google did not return the updated contact photo");
+        }
+        mergedContact = updated;
+      } catch (error: unknown) {
+        const reason = error instanceof ArgumentError ? error.message : "Google did not confirm the contact photo copy";
+        const details = updatePersonFields ? " Contact details were already added to the target." : "";
+        // Don't retry the whole merge after a separate photo request.
+        throw new ServiceError(`${reason}.${details} Preview the current cards before retrying.`, "CONTACT_PHOTO_COPY_FAILED");
+      }
     }
     return {
       dryRun,
@@ -877,6 +921,7 @@ export class ContactsService extends BaseService {
       etag: target.etag,
       additions,
       updatePersonFields,
+      photo,
       ...(!dryRun ? { mergedContact } : {}),
     };
   }

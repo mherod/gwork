@@ -261,7 +261,10 @@ describe("handleContactsCommand re-auth retry", () => {
   });
 
   it("previews selected merges by default and requires confirmation for a copy", async () => {
-    const mergeContacts = mock(async () => ({ additions: {}, target: "people/c1", sources: ["people/c2"] }));
+    const mergeContacts = mock(async () => ({
+      additions: {}, target: "people/c1", sources: ["people/c2"],
+      photo: { conflict: false, requiresChoice: false, candidates: [], action: "keep" },
+    }));
     const factory = () => ({ initialize: async () => {}, mergeContacts }) as unknown as ContactsService;
     await handleContactsCommand("merge", ["people/c1", "people/c2", "-f", "json"], "default", factory);
     await handleContactsCommand("merge", ["people/c1", "people/c2", "--confirm", "--if-match", "v1", "-f", "json"], "default", factory);
@@ -272,6 +275,62 @@ describe("handleContactsCommand re-auth retry", () => {
       [["people/c2"], "people/c1", { dryRun: false, ifMatch: "v1" }],
     ]);
     expect(processExitSpy.mock.calls.map(([code]) => code)).toEqual([1, 1]);
+  });
+
+  it("lists photo choices in merge previews in both formats", async () => {
+    const preview = {
+      additions: {}, target: "people/c1", sources: ["people/c2"],
+      photo: {
+        conflict: true, requiresChoice: true, action: "choose",
+        candidates: [
+          { resourceName: "people/c1", displayName: "Target contact", role: "target" },
+          { resourceName: "people/c2", displayName: "Source contact", role: "source" },
+        ],
+      },
+    };
+    const mergeContacts = mock(async () => preview);
+    const factory = () => ({ initialize: async () => {}, mergeContacts }) as unknown as ContactsService;
+
+    await handleContactsCommand("merge", ["people/c1", "people/c2"], "default", factory);
+    expect(consoleLogSpy.mock.calls.flat()).toEqual(expect.arrayContaining([
+      "These contacts have different saved photos.",
+      "  Target Target contact (people/c1)",
+      "  Source Source contact (people/c2)",
+      "Choose a photo with --keep-photo <contact-id> before confirming the merge.",
+    ]));
+
+    await handleContactsCommand("merge", ["people/c1", "people/c2", "--format", "json"], "default", factory);
+    expect(JSON.parse(stdout[0]!)).toEqual(preview);
+  });
+
+  it("passes full and short photo IDs and reports a photo-only copy", async () => {
+    const mergeContacts = mock(async () => ({
+      additions: {}, target: "people/c1", sources: ["people/c2"],
+      photo: {
+        conflict: false, requiresChoice: false, action: "copy", selectedResourceName: "people/c2", candidates: [],
+      },
+    }));
+    const factory = () => ({ initialize: async () => {}, mergeContacts }) as unknown as ContactsService;
+
+    await handleContactsCommand("merge", ["people/c1", "people/c2", "--keep-photo", "c2"], "default", factory);
+    expect(consoleLogSpy.mock.calls.flat()).toContain("Photo to copy from people/c2");
+
+    await handleContactsCommand("merge", ["people/c1", "people/c2", "--confirm", "--keep-photo", "people/c2"], "default", factory);
+    expect(consoleLogSpy.mock.calls.flat()).toContain("Photo copied from people/c2");
+    expect(mergeContacts.mock.calls).toEqual([
+      [["people/c2"], "people/c1", { dryRun: true, ifMatch: undefined, keepPhoto: "c2" }],
+      [["people/c2"], "people/c1", { dryRun: false, ifMatch: undefined, keepPhoto: "people/c2" }],
+    ]);
+  });
+
+  it("rejects a blank photo ID before invoking the merge service", async () => {
+    const mergeContacts = mock(async () => ({}));
+    const factory = () => ({ initialize: async () => {}, mergeContacts }) as unknown as ContactsService;
+
+    await handleContactsCommand("merge", ["people/c1", "people/c2", "--confirm", "--keep-photo", "  "], "default", factory);
+    expect(mergeContacts).not.toHaveBeenCalled();
+    expect(logServiceErrorCalls[0]).toMatchObject({ message: "Supply a contact ID for --keep-photo" });
+    expect(processExitSpy).toHaveBeenCalledWith(1);
   });
 
   it("keeps automatically detected candidates read-only in both output formats", async () => {

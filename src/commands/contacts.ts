@@ -847,6 +847,7 @@ async function mergeContacts(contactsService: ContactsService, args: string[]) {
       confirm: { type: "boolean" },
       "dry-run": { type: "boolean" },
       "if-match": { type: "string" },
+      "keep-photo": { type: "string" },
       format: { type: "string", short: "f", default: "table" },
     },
   });
@@ -858,13 +859,24 @@ async function mergeContacts(contactsService: ContactsService, args: string[]) {
     throw new ArgumentError("Use either --dry-run or --confirm");
   }
   if (values["if-match"] === "") throw new ArgumentError("Supply a version for --if-match");
+  const keepPhoto = values["keep-photo"]?.trim();
+  if (keepPhoto === "") throw new ArgumentError("Supply a contact ID for --keep-photo");
 
   const dryRun = !values.confirm;
   const spinner = ora(dryRun ? "Previewing contact merge..." : "Copying contact details...").start();
   try {
-    const result = await contactsService.mergeContacts(sources, target, { dryRun, ifMatch: values["if-match"] });
-    const changed = Object.keys(result.additions).length > 0;
-    spinner.succeed(!changed ? "The target already contains these details" : dryRun ? "Merge preview ready" : "Contact details copied");
+    const result = await contactsService.mergeContacts(sources, target, {
+      dryRun,
+      ifMatch: values["if-match"],
+      ...(keepPhoto === undefined ? {} : { keepPhoto }),
+    });
+    const { photo } = result;
+    const addedDetails = Object.keys(result.additions).length > 0;
+    let status = "The target already contains these details";
+    if (dryRun) status = "Merge preview ready";
+    else if (photo.action === "copy") status = addedDetails ? "Contact details and photo copied" : "Contact photo copied";
+    else if (addedDetails) status = "Contact details copied";
+    spinner.succeed(status);
     if (json) {
       await writeContactJson(result);
     } else {
@@ -873,6 +885,20 @@ async function mergeContacts(contactsService: ContactsService, args: string[]) {
       if (result.etag) logger.info(`ETag: ${result.etag}`);
       for (const [field, entries] of Object.entries(result.additions)) {
         logger.info(`${field}: ${entries.length} item(s) ${dryRun ? "to add" : "added"}`);
+      }
+      if (photo.conflict) {
+        logger.info("These contacts have different saved photos.");
+        for (const { role, resourceName, displayName } of photo.candidates) {
+          const contact = displayName ? `${displayName} (${resourceName})` : resourceName;
+          logger.info(`  ${role === "target" ? "Target" : "Source"} ${contact}`);
+        }
+      }
+      if (photo.requiresChoice) {
+        logger.info("Choose a photo with --keep-photo <contact-id> before confirming the merge.");
+      } else if (photo.action === "copy" && photo.selectedResourceName) {
+        logger.info(dryRun ? `Photo to copy from ${photo.selectedResourceName}` : `Photo copied from ${photo.selectedResourceName}`);
+      } else if (photo.selectedResourceName) {
+        logger.info(`Keeping the photo from ${photo.selectedResourceName}`);
       }
     }
   } catch (error: unknown) {
